@@ -78,6 +78,12 @@ tasks_rejected = Counter(
     labelnames=["task_type"],
 )
 
+workflows_total = Counter(
+    "conductor_workflows_total",
+    "Total number of workflows reaching a terminal status.",
+    labelnames=["status"],
+)
+
 # -- Histogram --
 task_duration = Histogram(
     "conductor_task_duration_seconds",
@@ -100,6 +106,26 @@ task_duration = Histogram(
         10.0,
         30.0,
         60.0,
+    ),
+)
+
+workflow_duration = Histogram(
+    "conductor_workflow_duration_seconds",
+    "Workflow duration from creation to terminal status in seconds.",
+    buckets=(
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        30.0,
+        60.0,
+        300.0,
+        900.0,
+        3600.0,
     ),
 )
 
@@ -169,6 +195,20 @@ def observe_task_duration(task_type: str, duration_seconds: float) -> None:
         duration_seconds: Wall-clock duration in seconds.
     """
     task_duration.labels(task_type=task_type).observe(duration_seconds)
+
+
+def inc_workflows(status: str) -> None:
+    """Increment the workflow counter for a terminal *status*."""
+    workflows_total.labels(status=status).inc()
+
+
+def observe_workflow_duration(duration_seconds: float) -> None:
+    """Record an observation of workflow duration.
+
+    Args:
+        duration_seconds: Wall-clock duration from creation to terminal status.
+    """
+    workflow_duration.observe(duration_seconds)
 
 
 def set_workers_active(count: int) -> None:

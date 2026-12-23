@@ -28,7 +28,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0f\x63onductor.proto\x12\tconductor\"h\n\x0bTaskRequest\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\x11\n\ttask_type\x18\x02 \x01(\t\x12\x0f\n\x07payload\x18\x03 \x01(\x0c\x12\x0f\n\x07persist\x18\x04 \x01(\x08\x12\x13\n\x0btraceparent\x18\x05 \x01(\t\"d\n\x0cTaskResponse\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\x0f\n\x07success\x18\x02 \x01(\x08\x12\x0e\n\x06result\x18\x03 \x01(\x0c\x12\r\n\x05\x65rror\x18\x04 \x01(\t\x12\x13\n\x0btraceparent\x18\x05 \x01(\t\"$\n\x0fRegisterRequest\x12\x11\n\ttask_type\x18\x01 \x01(\t\"H\n\x10RegisterResponse\x12\x12\n\nregistered\x18\x01 \x01(\x08\x12\x11\n\ttask_type\x18\x02 \x01(\t\x12\r\n\x05\x65rror\x18\x03 \x01(\t\"\x0f\n\rStatusRequest\"\xca\x01\n\x0cWorkerStatus\x12\x11\n\tworker_id\x18\x01 \x01(\t\x12\x0e\n\x06status\x18\x02 \x01(\t\x12\x16\n\x0euptime_seconds\x18\x03 \x01(\x01\x12\x1d\n\x15tasks_processed_total\x18\x04 \x01(\x03\x12\x1a\n\x12tasks_failed_total\x18\x05 \x01(\x03\x12\x1b\n\x13registered_handlers\x18\x06 \x03(\t\x12\x14\n\x0cgrpc_enabled\x18\x07 \x01(\x08\x12\x11\n\tgrpc_port\x18\x08 \x01(\x05\x32\xe3\x01\n\x0f\x43onductorWorker\x12>\n\x0bProcessTask\x12\x16.conductor.TaskRequest\x1a\x17.conductor.TaskResponse\x12J\n\x0fRegisterHandler\x12\x1a.conductor.RegisterRequest\x1a\x1b.conductor.RegisterResponse\x12\x44\n\x0fGetWorkerStatus\x12\x18.conductor.StatusRequest\x1a\x17.conductor.WorkerStatusb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0f\x63onductor.proto\x12\tconductor\"h\n\x0bTaskRequest\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\x11\n\ttask_type\x18\x02 \x01(\t\x12\x0f\n\x07payload\x18\x03 \x01(\x0c\x12\x0f\n\x07persist\x18\x04 \x01(\x08\x12\x13\n\x0btraceparent\x18\x05 \x01(\t\"d\n\x0cTaskResponse\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\x0f\n\x07success\x18\x02 \x01(\x08\x12\x0e\n\x06result\x18\x03 \x01(\x0c\x12\r\n\x05\x65rror\x18\x04 \x01(\t\x12\x13\n\x0btraceparent\x18\x05 \x01(\t\"$\n\x0fRegisterRequest\x12\x11\n\ttask_type\x18\x01 \x01(\t\"H\n\x10RegisterResponse\x12\x12\n\nregistered\x18\x01 \x01(\x08\x12\x11\n\ttask_type\x18\x02 \x01(\t\x12\r\n\x05\x65rror\x18\x03 \x01(\t\"\x0f\n\rStatusRequest\"\xca\x01\n\x0cWorkerStatus\x12\x11\n\tworker_id\x18\x01 \x01(\t\x12\x0e\n\x06status\x18\x02 \x01(\t\x12\x16\n\x0euptime_seconds\x18\x03 \x01(\x01\x12\x1d\n\x15tasks_processed_total\x18\x04 \x01(\x03\x12\x1a\n\x12tasks_failed_total\x18\x05 \x01(\x03\x12\x1b\n\x13registered_handlers\x18\x06 \x03(\t\x12\x14\n\x0cgrpc_enabled\x18\x07 \x01(\x08\x12\x11\n\tgrpc_port\x18\x08 \x01(\x05\"\x89\x01\n\x0fWorkflowNodeDef\x12\x0c\n\x04name\x18\x01 \x01(\t\x12\x0f\n\x07handler\x18\x02 \x01(\t\x12\x0f\n\x07payload\x18\x03 \x01(\x0c\x12\x12\n\ndepends_on\x18\x04 \x03(\t\x12\r\n\x05route\x18\x05 \x01(\t\x12\x10\n\x08priority\x18\x06 \x01(\x05\x12\x11\n\tcondition\x18\x07 \x01(\t\"\x80\x01\n\x0fWorkflowRequest\x12\x0c\n\x04name\x18\x01 \x01(\t\x12)\n\x05nodes\x18\x02 \x03(\x0b\x32\x1a.conductor.WorkflowNodeDef\x12\x0e\n\x06inputs\x18\x03 \x01(\x0c\x12\x0f\n\x07version\x18\x04 \x01(\x05\x12\x13\n\x0btraceparent\x18\x05 \x01(\t\"(\n\x11WorkflowIdRequest\x12\x13\n\x0bworkflow_id\x18\x01 \x01(\t\"S\n\x14ListWorkflowsRequest\x12\x0e\n\x06status\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\r\n\x05limit\x18\x03 \x01(\x05\x12\x0e\n\x06offset\x18\x04 \x01(\x05\"\x99\x01\n\x10WorkflowResponse\x12\x13\n\x0bworkflow_id\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x0f\n\x07version\x18\x03 \x01(\x05\x12\x0e\n\x06status\x18\x04 \x01(\t\x12\x0e\n\x06inputs\x18\x05 \x01(\x0c\x12\r\n\x05nodes\x18\x06 \x01(\x0c\x12\r\n\x05\x65rror\x18\x07 \x01(\t\x12\x13\n\x0btraceparent\x18\x08 \x01(\t\"F\n\x14WorkflowListResponse\x12.\n\tworkflows\x18\x01 \x03(\x0b\x32\x1b.conductor.WorkflowResponse2\x98\x04\n\x0f\x43onductorWorker\x12>\n\x0bProcessTask\x12\x16.conductor.TaskRequest\x1a\x17.conductor.TaskResponse\x12J\n\x0fRegisterHandler\x12\x1a.conductor.RegisterRequest\x1a\x1b.conductor.RegisterResponse\x12\x44\n\x0fGetWorkerStatus\x12\x18.conductor.StatusRequest\x1a\x17.conductor.WorkerStatus\x12I\n\x0eSubmitWorkflow\x12\x1a.conductor.WorkflowRequest\x1a\x1b.conductor.WorkflowResponse\x12H\n\x0bGetWorkflow\x12\x1c.conductor.WorkflowIdRequest\x1a\x1b.conductor.WorkflowResponse\x12Q\n\rListWorkflows\x12\x1f.conductor.ListWorkflowsRequest\x1a\x1f.conductor.WorkflowListResponse\x12K\n\x0e\x43\x61ncelWorkflow\x12\x1c.conductor.WorkflowIdRequest\x1a\x1b.conductor.WorkflowResponseb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -47,6 +47,18 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_STATUSREQUEST']._serialized_end=365
   _globals['_WORKERSTATUS']._serialized_start=368
   _globals['_WORKERSTATUS']._serialized_end=570
-  _globals['_CONDUCTORWORKER']._serialized_start=573
-  _globals['_CONDUCTORWORKER']._serialized_end=800
+  _globals['_WORKFLOWNODEDEF']._serialized_start=573
+  _globals['_WORKFLOWNODEDEF']._serialized_end=710
+  _globals['_WORKFLOWREQUEST']._serialized_start=713
+  _globals['_WORKFLOWREQUEST']._serialized_end=841
+  _globals['_WORKFLOWIDREQUEST']._serialized_start=843
+  _globals['_WORKFLOWIDREQUEST']._serialized_end=883
+  _globals['_LISTWORKFLOWSREQUEST']._serialized_start=885
+  _globals['_LISTWORKFLOWSREQUEST']._serialized_end=968
+  _globals['_WORKFLOWRESPONSE']._serialized_start=971
+  _globals['_WORKFLOWRESPONSE']._serialized_end=1124
+  _globals['_WORKFLOWLISTRESPONSE']._serialized_start=1126
+  _globals['_WORKFLOWLISTRESPONSE']._serialized_end=1196
+  _globals['_CONDUCTORWORKER']._serialized_start=1199
+  _globals['_CONDUCTORWORKER']._serialized_end=1735
 # @@protoc_insertion_point(module_scope)

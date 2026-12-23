@@ -68,6 +68,7 @@ CONDUCTOR_TABLES: tuple[str, ...] = (
     "conductor_tasks",
     "conductor_workers",
     "conductor_recurring_tasks",
+    "conductor_workflows",
 )
 """Every table holding test data, in foreign-key-safe deletion order."""
 

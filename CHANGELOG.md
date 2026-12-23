@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+### Added
+
+- **Workflow DAGs** — `Workflow`/`WorkflowNode`/`WorkflowStatus` models and
+  `TaskQueue.submit_workflow()`, `get_workflow()`, `list_workflows()`,
+  `cancel_workflow()`. A workflow is submitted in one transaction: every node
+  becomes an ordinary task row (`node_name` = node name, `task_type` =
+  `handler` or the node name), dependencies are translated from node names to
+  task IDs, and the existing polling/claiming machinery executes the DAG.
+  Validation rejects duplicate names, unknown dependencies and full dependency
+  cycles (Kahn's algorithm). Independent nodes fan out concurrently.
+- **Conditional nodes** — `WorkflowNode.condition` names a registered handler
+  invoked with `{workflow_id, node, inputs, payload, upstream}` after the
+  node's dependencies are all satisfied. A truthy return runs the node; a falsy
+  return **skips** it (marked `cancelled` with `condition '<name>' was false`,
+  which satisfies dependents); a raising or unregistered condition handler
+  marks the node `blocked` (propagated transitively).
+- **Workflow versioning** — `(name, version)` is immutable (`TaskError` on
+  duplicate submission); `TaskQueue.next_workflow_version(name)` returns the
+  next free version and `list_workflow_versions(name)` returns the history
+  newest-first; `submit_workflow(..., version=N)` overrides the version.
+- **Dashboard workflows** — `GET /api/workflows`, `GET /api/workflows/{id}`
+  (nodes, statuses, DAG edges), `POST /api/workflows/{id}/cancel`, plus React
+  workflow list and detail pages with a hand-rolled SVG DAG.
+- **gRPC workflow RPCs** — `SubmitWorkflow`, `GetWorkflow`, `ListWorkflows`
+  and `CancelWorkflow` on the `ConductorWorker` service (stubs regenerated;
+  `.pyi` updated).
+- **CLI** — `conductor workflows list|show|cancel`.
+- **Observability** — `conductor.workflow.submit`, `conductor.workflow.cancel`
+  and `conductor.workflow.node.skip` spans; `conductor_workflows_total{status}`
+  counter and `conductor_workflow_duration_seconds` histogram.
+- **Schema v8** — `conductor_workflows` table plus `workflow_id`, `node_name`
+  and `condition_name` on `conductor_tasks` (DLQ preserves `workflow_id`);
+  `SchemaManager` migrates v6→v7→v8 idempotently on PostgreSQL while SQLite and
+  MySQL ship the latest shape.
+- `examples/13_workflow_dag.py` (parallel fan-out, conditional skip, versioning)
+  and a cross-platform `scripts/build_frontend.ps1` alongside the bash script.
+
+### Fixed
+
+- `WorkflowNode.handler` now determines the task type of the generated task
+  (falling back to the node name), matching the documented API.
+- The worker persists derived workflow statuses (`running`/`completed`/`failed`)
+  after terminal task events so `list_workflows(status=...)` and the dashboard
+  are accurate; terminal statuses transition exactly once (metrics recorded
+  once under concurrent workers).
+- `tests/perf/test_benchmarks.py` no longer imports the Unix-only `resource`
+  module at import time, so the perf suite collects and runs on Windows (uses
+  `GetProcessMemoryInfo` via ctypes there).
+- `Worker.get_status()` reports the **bound** gRPC port (useful with
+  `grpc_port=0`) and the gRPC integration suite binds an ephemeral port, so it
+  no longer fails when another process holds a fixed port.
+
 ## [0.3.1] - 2026-09-15
 
 ### Fixed

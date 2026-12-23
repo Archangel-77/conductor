@@ -43,6 +43,12 @@ SPAN_SUBMIT = "conductor.task.submit"
 SPAN_SUBMIT_MANY = "conductor.task.submit_many"
 """Span name for a batch submission."""
 
+SPAN_SUBMIT_WORKFLOW = "conductor.workflow.submit"
+"""Span name for submitting a workflow (DAG of tasks)."""
+
+SPAN_CANCEL_WORKFLOW = "conductor.workflow.cancel"
+"""Span name for cancelling a workflow."""
+
 SPAN_EXECUTE = "conductor.task.execute"
 """Span name for executing a task on a worker."""
 
@@ -60,6 +66,9 @@ SPAN_RECURRING_FIRE = "conductor.recurring.fire"
 
 SPAN_BLOCK_DEPENDENTS = "conductor.task.block_dependents"
 """Span name for propagating a terminal failure to dependent tasks."""
+
+SPAN_WORKFLOW_NODE_SKIP = "conductor.workflow.node.skip"
+"""Span name for evaluating a workflow node condition."""
 
 ATTR_TASK_ID = "task.id"
 """Span attribute: task identifier."""
@@ -81,6 +90,15 @@ ATTR_TASK_STATUS = "task.status"
 
 ATTR_WORKER_ID = "conductor.worker_id"
 """Span attribute: worker identity."""
+
+ATTR_WORKFLOW_ID = "workflow.id"
+"""Span attribute: workflow identifier."""
+
+ATTR_WORKFLOW_NAME = "workflow.name"
+"""Span attribute: workflow name."""
+
+ATTR_WORKFLOW_NODE = "workflow.node"
+"""Span attribute: workflow node name."""
 
 
 @dataclass(frozen=True)
@@ -508,6 +526,9 @@ __all__: list[str] = [
     "ATTR_TASK_STATUS",
     "ATTR_TASK_TYPE",
     "ATTR_WORKER_ID",
+    "ATTR_WORKFLOW_ID",
+    "ATTR_WORKFLOW_NAME",
+    "ATTR_WORKFLOW_NODE",
     "EXPORTERS",
     "NoOpBackend",
     "NoOpSpan",
@@ -517,8 +538,11 @@ __all__: list[str] = [
     "SPAN_DLQ_RETRY",
     "SPAN_EXECUTE",
     "SPAN_RECURRING_FIRE",
+    "SPAN_CANCEL_WORKFLOW",
     "SPAN_SUBMIT",
     "SPAN_SUBMIT_MANY",
+    "SPAN_SUBMIT_WORKFLOW",
+    "SPAN_WORKFLOW_NODE_SKIP",
     "SpanLike",
     "TracingBackend",
     "TracingConfig",

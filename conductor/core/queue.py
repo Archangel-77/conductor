@@ -19,6 +19,8 @@ from conductor.core.models import (
     RetryPolicy,
     Task,
     TaskStatus,
+    Workflow,
+    WorkflowStatus,
     generate_task_id,
     utc_now,
 )
@@ -27,7 +29,7 @@ from conductor.db.queries import QueryBuilder
 from conductor.db.schema import SchemaManager
 from conductor.exceptions import TaskError
 from conductor.observability import tracing
-from conductor.observability.metrics import inc_tasks_submitted
+from conductor.observability.metrics import inc_tasks_submitted, inc_workflows
 
 logger = logging.getLogger("conductor.core.queue")
 
@@ -65,6 +67,16 @@ def _validate_route(route: str) -> None:
     """
     if not isinstance(route, str) or not route.strip():
         raise ValueError("route must be a non-empty string")
+
+
+def _validate_not_empty(value: Any, name: str) -> None:
+    """Validate *value* is a non-empty string.
+
+    Raises:
+        ValueError: If ``value`` is not a non-empty string.
+    """
+    if not value or (isinstance(value, str) and not value.strip()):
+        raise ValueError(f"{name} must not be empty")
 
 
 def _validate_depends_on(depends_on: Optional[list[str]]) -> None:
@@ -112,6 +124,7 @@ class TaskQueue:
         pool_timeout: float = 30.0,
         command_timeout: float = 60.0,
         busy_timeout: float = 5.0,
+        pool: Optional[DatabasePool] = None,
     ) -> None:
         self._database_url = database_url
         # Reserved for Sprint 3 (Worker) — timeout for individual task execution
@@ -122,16 +135,26 @@ class TaskQueue:
         # Apply log level to the conductor logger hierarchy
         logging.getLogger("conductor").setLevel(log_level.upper())
 
-        self._pool = DatabasePool(
-            dsn=database_url,
-            min_size=pool_min_size,
-            max_size=pool_max_size,
-            timeout=pool_timeout,
-            command_timeout=command_timeout,
-            busy_timeout=busy_timeout,
+        # A shared pool (e.g. a Worker's) is reused as-is: it is already
+        # connected and schema-checked, and disconnecting this queue leaves
+        # the pool open for its owner.
+        self._owns_pool = pool is None
+        self._pool = (
+            pool
+            if pool is not None
+            else DatabasePool(
+                dsn=database_url,
+                min_size=pool_min_size,
+                max_size=pool_max_size,
+                timeout=pool_timeout,
+                command_timeout=command_timeout,
+                busy_timeout=busy_timeout,
+            )
         )
         self._queries: Optional[QueryBuilder] = None
-        self._connected = False
+        self._connected = pool is not None and pool.is_connected
+        if self._connected:
+            self._queries = QueryBuilder(self._pool)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -139,6 +162,8 @@ class TaskQueue:
 
     async def connect(self) -> None:
         """Connect to the database and ensure the schema exists."""
+        if self._connected and self._queries is not None:
+            return
         await self._pool.connect()
         await SchemaManager(self._pool).ensure_schema()
         self._queries = QueryBuilder(self._pool)
@@ -149,8 +174,9 @@ class TaskQueue:
         )
 
     async def disconnect(self) -> None:
-        """Close the database connection."""
-        await self._pool.disconnect()
+        """Close the database connection (a shared pool is left open)."""
+        if self._owns_pool:
+            await self._pool.disconnect()
         self._connected = False
         logger.info(
             "TaskQueue disconnected.",
@@ -610,6 +636,7 @@ class TaskQueue:
                     "started_at": None,
                     "completed_at": None,
                     "traceparent": dlq_row.get("traceparent"),
+                    "workflow_id": dlq_row.get("workflow_id"),
                 }
                 await self._query.insert_task(task_dict)
 
@@ -667,6 +694,249 @@ class TaskQueue:
         self._require_connected()
         return await self._query.count_dlq_tasks(
             include_discarded=include_discarded,
+        )
+
+    # ------------------------------------------------------------------
+    # Workflow management
+    # ------------------------------------------------------------------
+
+    async def submit_workflow(
+        self,
+        workflow: Workflow,
+        *,
+        inputs: Optional[dict[str, Any]] = None,
+        version: Optional[int] = None,
+    ) -> str:
+        """Submit a workflow (DAG of tasks) in a single transaction.
+
+        Each node becomes an ordinary ``Task`` row: ``task_type`` is the node
+        name, node dependencies are translated from node names to task IDs,
+        and the node payload is merged with the workflow inputs (node payload
+        wins on key collision).  Execution then runs through the existing
+        polling/claiming machinery — ``depends_on`` gates ordering.
+
+        Versions are immutable: submitting an existing ``(name, version)``
+        raises :class:`~conductor.exceptions.TaskError`.  Use
+        :meth:`next_workflow_version` to pick the next free version.
+
+        Args:
+            workflow: The workflow to submit (validated: no cycles, no
+                unknown dependencies).
+            inputs: Optional workflow-level inputs merged into every node
+                payload (merged over ``workflow.inputs``; node payload wins).
+            version: Optional version override; defaults to
+                ``workflow.version``.
+
+        Returns:
+            The unique workflow ID.
+
+        Raises:
+            ValueError: If ``inputs`` is not a dict or ``version`` is < 1.
+            TaskError: If the DAG is invalid, the ``(name, version)`` already
+                exists, or insertion fails.
+        """
+        self._require_connected()
+
+        if inputs is not None and not isinstance(inputs, dict):
+            raise ValueError("inputs must be a dict")
+        effective_version = version if version is not None else workflow.version
+        if isinstance(effective_version, bool) or not isinstance(effective_version, int):
+            raise ValueError("version must be an integer")
+        if effective_version < 1:
+            raise ValueError("version must be >= 1")
+
+        workflow.validate()
+        merged_inputs = dict(workflow.inputs)
+        if inputs:
+            merged_inputs.update(inputs)
+
+        now = utc_now()
+        # Node name -> generated task ID, so dependencies can be translated.
+        node_to_task_id: dict[str, str] = {node.name: generate_task_id() for node in workflow.nodes}
+
+        with tracing.span(
+            tracing.SPAN_SUBMIT_WORKFLOW,
+            attributes={
+                tracing.ATTR_WORKFLOW_ID: workflow.workflow_id,
+                tracing.ATTR_WORKFLOW_NAME: workflow.name,
+                "workflow.version": effective_version,
+                "workflow.node_count": len(workflow.nodes),
+            },
+        ) as active:
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    existing = await self._query.select_workflow_version(
+                        workflow.name, effective_version, conn=conn
+                    )
+                    if existing is not None:
+                        raise TaskError(
+                            f"Workflow '{workflow.name}' version "
+                            f"{effective_version} already exists"
+                        )
+                    await self._query.insert_workflow(
+                        {
+                            "workflow_id": workflow.workflow_id,
+                            "name": workflow.name,
+                            "version": effective_version,
+                            "status": WorkflowStatus.PENDING.value,
+                            "inputs": merged_inputs,
+                            "created_at": now,
+                            "updated_at": now,
+                        },
+                        conn=conn,
+                    )
+                    batch_traceparent = tracing.current_traceparent()
+                    for node in workflow.nodes:
+                        task = Task(
+                            task_id=node_to_task_id[node.name],
+                            task_type=node.handler or node.name,
+                            payload={**merged_inputs, **node.payload},
+                            status=TaskStatus.PENDING,
+                            priority=node.priority,
+                            route=node.route,
+                            depends_on=[node_to_task_id[dep] for dep in node.depends_on],
+                            created_at=now,
+                            traceparent=batch_traceparent,
+                            workflow_id=workflow.workflow_id,
+                            node_name=node.name,
+                            condition_name=node.condition,
+                        )
+                        await self._query.insert_task(_task_to_db_dict(task), conn=conn)
+                        inc_tasks_submitted(node.name)
+
+            tracing.set_task_attributes(active, task_id=workflow.workflow_id)
+
+        logger.info(
+            "Workflow submitted: %s (%s v%d, %d nodes)",
+            workflow.workflow_id,
+            workflow.name,
+            effective_version,
+            len(workflow.nodes),
+            extra={
+                "workflow_id": workflow.workflow_id,
+                "workflow_name": workflow.name,
+                "workflow_version": effective_version,
+            },
+        )
+        return workflow.workflow_id
+
+    async def get_workflow(self, workflow_id: str) -> Optional[Workflow]:
+        """Fetch a workflow by ID with its status derived from member tasks.
+
+        Args:
+            workflow_id: The unique workflow identifier.
+
+        Returns:
+            A ``Workflow`` (status derived: all member tasks completed or
+            cancelled → ``COMPLETED``; any failed/blocked → ``FAILED``; any
+            processing/retrying → ``RUNNING``; else ``PENDING``; a stored
+            ``cancelled`` status wins) or ``None``.
+        """
+        self._require_connected()
+        row = await self._query.select_workflow(workflow_id)
+        if row is None:
+            return None
+        workflow = Workflow.from_dict(row)
+        task_rows = await self._query.select_workflow_tasks(workflow_id)
+        if workflow.status == WorkflowStatus.CANCELLED:
+            return workflow
+        status = _derive_workflow_status(task_rows)
+        object.__setattr__(workflow, "status", status)
+        return workflow
+
+    async def list_workflows(
+        self,
+        status: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+        *,
+        name: Optional[str] = None,
+    ) -> list[Workflow]:
+        """List workflows, newest first, optionally filtered by status/name.
+
+        Args:
+            status: If set, only workflows in this status (stored status).
+            limit: Maximum number of workflows to return.
+            offset: Number of workflows to skip (for pagination).
+            name: If set, only workflows with this name (all versions).
+
+        Returns:
+            A list of ``Workflow`` objects.
+        """
+        self._require_connected()
+        rows = await self._query.select_workflows(
+            status=status, limit=limit, offset=offset, name=name
+        )
+        return [Workflow.from_dict(r) for r in rows]
+
+    async def list_workflow_versions(self, name: str) -> list[Workflow]:
+        """List every submitted version of a workflow, newest version first.
+
+        Args:
+            name: Workflow name.
+
+        Returns:
+            The ``Workflow`` rows for *name* ordered by ``version`` descending.
+        """
+        self._require_connected()
+        _validate_not_empty(name, "name")
+        rows = await self._query.select_workflow_versions(name)
+        return [Workflow.from_dict(r) for r in rows]
+
+    async def next_workflow_version(self, name: str) -> int:
+        """Return the next free version number for a workflow name.
+
+        Args:
+            name: Workflow name.
+
+        Returns:
+            ``1`` when the name has never been submitted, else the highest
+            existing version plus one.
+        """
+        self._require_connected()
+        _validate_not_empty(name, "name")
+        rows = await self._query.select_workflow_versions(name)
+        if not rows:
+            return 1
+        return max(int(r["version"]) for r in rows) + 1
+
+    async def cancel_workflow(self, workflow_id: str) -> None:
+        """Cancel all cancellable tasks of a workflow.
+
+        Cancels ``pending``/``retrying`` member tasks (mirrors
+        ``cancel_task``); tasks already in a terminal state are left alone.
+        Sets the workflow status to ``cancelled`` unless it is already in a
+        terminal status.
+
+        Args:
+            workflow_id: The unique workflow identifier.
+
+        Raises:
+            TaskError: If the workflow does not exist.
+        """
+        self._require_connected()
+        row = await self._query.select_workflow(workflow_id)
+        if row is None:
+            raise TaskError(f"Workflow '{workflow_id}' not found.")
+
+        with tracing.span(
+            tracing.SPAN_CANCEL_WORKFLOW,
+            attributes={tracing.ATTR_WORKFLOW_ID: workflow_id},
+        ):
+            task_rows = await self._query.select_workflow_tasks(workflow_id)
+            for task_row in task_rows:
+                if task_row.get("status") in ("pending", "retrying"):
+                    await self._query.cancel_task(task_row["task_id"])
+            transitioned = await self._query.transition_workflow_status(
+                workflow_id, WorkflowStatus.CANCELLED.value
+            )
+            if transitioned:
+                inc_workflows(WorkflowStatus.CANCELLED.value)
+
+        logger.info(
+            "Workflow cancelled: %s",
+            workflow_id,
+            extra={"workflow_id": workflow_id},
         )
 
     # ------------------------------------------------------------------
@@ -894,6 +1164,30 @@ class TaskQueue:
 # ---------------------------------------------------------------------------
 
 
+def _derive_workflow_status(task_rows: list[dict[str, Any]]) -> WorkflowStatus:
+    """Derive a workflow's status from its member task rows.
+
+    Rules (evaluated in order):
+
+    - any ``failed``/``blocked`` task → ``FAILED``
+    - any ``processing``/``retrying`` task → ``RUNNING``
+    - all tasks ``completed``/``cancelled`` (and at least one task) →
+      ``COMPLETED``
+    - otherwise → ``PENDING``
+
+    A workflow whose stored status is ``cancelled`` (via ``cancel_workflow``)
+    stays ``CANCELLED`` even when every member task is terminal.
+    """
+    statuses = {row.get("status") for row in task_rows}
+    if statuses & {"failed", "blocked"}:
+        return WorkflowStatus.FAILED
+    if statuses & {"processing", "retrying"}:
+        return WorkflowStatus.RUNNING
+    if task_rows and statuses <= {"completed", "cancelled"}:
+        return WorkflowStatus.COMPLETED
+    return WorkflowStatus.PENDING
+
+
 def _task_to_db_dict(task: Task) -> dict[str, Any]:
     """Convert a ``Task`` to the dict format expected by ``QueryBuilder``.
 
@@ -919,6 +1213,9 @@ def _task_to_db_dict(task: Task) -> dict[str, Any]:
         "started_at": task.started_at,
         "completed_at": task.completed_at,
         "traceparent": task.traceparent,
+        "workflow_id": task.workflow_id,
+        "node_name": task.node_name,
+        "condition_name": task.condition_name,
     }
 
 

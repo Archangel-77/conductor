@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from typing import Any
 
+import grpc
 import pytest
 import pytest_asyncio
 import grpc.aio as grpc_aio
@@ -27,7 +29,7 @@ pytestmark = [
     pytest.mark.asyncio(loop_scope="module"),
 ]
 
-GRPC_PORT = 50061  # non-default port to avoid conflicts
+GRPC_PORT = 0  # 0 = ephemeral port; resolved to the bound port by the fixture
 
 
 # ===================================================================
@@ -37,7 +39,13 @@ GRPC_PORT = 50061  # non-default port to avoid conflicts
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module", name="grpc_worker", autouse=True)
 async def _grpc_worker_factory() -> Any:
-    """Start a Worker with an embedded gRPC server in the background."""
+    """Start a Worker with an embedded gRPC server in the background.
+
+    The server binds an ephemeral port (``grpc_port=0``) so the suite never
+    collides with another process that happens to hold a fixed port; the
+    bound port is exported through ``GRPC_PORT`` for the client stubs.
+    """
+    global GRPC_PORT
     from tests.conftest import TEST_DATABASE_URL, db_available
 
     if not db_available():
@@ -71,6 +79,7 @@ async def _grpc_worker_factory() -> Any:
     for _ in range(100):
         server = worker._grpc_server  # noqa: SLF001
         if server is not None and server.is_serving:
+            GRPC_PORT = server.port
             break
         await asyncio.sleep(0.05)
     else:
@@ -97,6 +106,7 @@ async def _cleanup(grpc_worker: Any) -> Any:
             await pool.execute("DELETE FROM conductor_tasks")
             await pool.execute("DELETE FROM conductor_workers")
             await pool.execute("DELETE FROM conductor_recurring_tasks")
+            await pool.execute("DELETE FROM conductor_workflows")
 
 
 # ===================================================================
@@ -186,3 +196,80 @@ class TestGrpcIntegration:
             )
 
         assert resp.success is True
+
+
+class TestGrpcWorkflowRPCs:
+
+    async def test_submit_get_list_and_cancel_workflow(self) -> None:
+        """SubmitWorkflow / GetWorkflow / ListWorkflows / CancelWorkflow round-trip."""
+        name = f"grpc-wf-{uuid.uuid4().hex[:8]}"
+        async with grpc_aio.insecure_channel(f"localhost:{GRPC_PORT}") as channel:
+            stub = conductor_pb2_grpc.ConductorWorkerStub(channel)
+            resp = await stub.SubmitWorkflow(
+                conductor_pb2.WorkflowRequest(
+                    name=name,
+                    inputs=json.dumps({"batch": "b1"}).encode("utf-8"),
+                    nodes=[
+                        conductor_pb2.WorkflowNodeDef(
+                            name="extract",
+                            handler="grpc_echo",
+                            payload=json.dumps({"message": "e"}).encode("utf-8"),
+                        ),
+                        conductor_pb2.WorkflowNodeDef(
+                            name="load",
+                            handler="grpc_echo",
+                            depends_on=["extract"],
+                            condition="gate",
+                        ),
+                    ],
+                )
+            )
+            assert resp.workflow_id
+            assert resp.name == name
+            assert resp.version == 1
+            assert resp.status == "pending"
+            assert json.loads(resp.inputs.decode("utf-8")) == {"batch": "b1"}
+
+            fetched = await stub.GetWorkflow(
+                conductor_pb2.WorkflowIdRequest(workflow_id=resp.workflow_id)
+            )
+            assert fetched.workflow_id == resp.workflow_id
+            nodes = json.loads(fetched.nodes.decode("utf-8"))
+            by_name = {node["name"]: node for node in nodes}
+            assert set(by_name) == {"extract", "load"}
+            assert by_name["load"]["depends_on"] == ["extract"]
+            assert by_name["load"]["condition"] == "gate"
+            assert by_name["load"]["status"] == "pending"
+
+            listed = await stub.ListWorkflows(conductor_pb2.ListWorkflowsRequest(name=name))
+            assert [w.workflow_id for w in listed.workflows] == [resp.workflow_id]
+
+            cancelled = await stub.CancelWorkflow(
+                conductor_pb2.WorkflowIdRequest(workflow_id=resp.workflow_id)
+            )
+            assert cancelled.status == "cancelled"
+
+    async def test_submit_duplicate_version_rejected(self) -> None:
+        """Versions are immutable: re-submitting (name, version) fails."""
+        name = f"grpc-wf-dup-{uuid.uuid4().hex[:8]}"
+        request = conductor_pb2.WorkflowRequest(
+            name=name,
+            nodes=[conductor_pb2.WorkflowNodeDef(name="only")],
+        )
+        async with grpc_aio.insecure_channel(f"localhost:{GRPC_PORT}") as channel:
+            stub = conductor_pb2_grpc.ConductorWorkerStub(channel)
+            await stub.SubmitWorkflow(request)
+            with pytest.raises(grpc.aio.AioRpcError) as excinfo:
+                await stub.SubmitWorkflow(request)
+
+        assert excinfo.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+    async def test_get_workflow_not_found(self) -> None:
+        async with grpc_aio.insecure_channel(f"localhost:{GRPC_PORT}") as channel:
+            stub = conductor_pb2_grpc.ConductorWorkerStub(channel)
+            with pytest.raises(grpc.aio.AioRpcError) as excinfo:
+                await stub.GetWorkflow(
+                    conductor_pb2.WorkflowIdRequest(workflow_id="no-such-workflow")
+                )
+
+        assert excinfo.value.code() == grpc.StatusCode.NOT_FOUND

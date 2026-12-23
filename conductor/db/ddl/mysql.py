@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS conductor_tasks (
     started_at      DATETIME(6),
     completed_at    DATETIME(6),
     traceparent     VARCHAR(255),
+    workflow_id     VARCHAR(64),
+    node_name       VARCHAR(255),
+    condition_name  VARCHAR(255),
 
     CONSTRAINT pk_tasks PRIMARY KEY (task_id),
     CONSTRAINT chk_task_status CHECK (
@@ -85,7 +88,8 @@ CREATE TABLE IF NOT EXISTS conductor_tasks (
     KEY idx_tasks_created_at (created_at),
     KEY idx_tasks_scheduled_for (scheduled_for),
     KEY idx_tasks_worker_id (worker_id),
-    KEY idx_tasks_polling (status, scheduled_for, priority DESC, created_at)
+    KEY idx_tasks_polling (status, scheduled_for, priority DESC, created_at),
+    KEY idx_tasks_workflow (workflow_id)
 ){_TABLE_SUFFIX};
 """
 
@@ -148,6 +152,7 @@ CREATE TABLE IF NOT EXISTS conductor_dead_letter (
     discard_reason  TEXT,
     discarded_at    DATETIME(6),
     traceparent     VARCHAR(255),
+    workflow_id     VARCHAR(64),
 
     CONSTRAINT pk_dead_letter PRIMARY KEY (task_id),
 
@@ -178,18 +183,41 @@ CREATE TABLE IF NOT EXISTS conductor_recurring_tasks (
 ){_TABLE_SUFFIX};
 """
 
+CREATE_WORKFLOWS_TABLE = f"""
+CREATE TABLE IF NOT EXISTS conductor_workflows (
+    workflow_id VARCHAR(64)  NOT NULL,
+    name        VARCHAR(255) NOT NULL,
+    version     INTEGER      NOT NULL DEFAULT 1,
+    status      VARCHAR(32)  NOT NULL DEFAULT 'pending',
+    inputs      JSON         NOT NULL,
+    created_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+
+    CONSTRAINT pk_workflows PRIMARY KEY (workflow_id),
+    CONSTRAINT chk_workflow_status CHECK (
+        status IN ('pending', 'running', 'completed', 'failed', 'cancelled')
+    ),
+    CONSTRAINT chk_workflow_version CHECK (version >= 1),
+
+    KEY idx_workflows_status (status),
+    KEY idx_workflows_name_version (name, version)
+){_TABLE_SUFFIX};
+"""
+
 CREATE_TABLE_STATEMENTS = [
     CREATE_TASKS_TABLE,
     CREATE_WORKERS_TABLE,
     CREATE_RETRIES_TABLE,
     CREATE_DEAD_LETTER_TABLE,
     CREATE_RECURRING_TASKS_TABLE,
+    CREATE_WORKFLOWS_TABLE,
 ]
 
 INDEX_STATEMENTS: list[str] = []
 """Indexes are declared inside the ``CREATE TABLE`` statements (see the module docstring)."""
 
 ROLLBACK_SQL = [
+    "DROP TABLE IF EXISTS conductor_workflows;",
     "DROP TABLE IF EXISTS conductor_recurring_tasks;",
     "DROP TABLE IF EXISTS conductor_dead_letter;",
     "DROP TABLE IF EXISTS conductor_retries;",
@@ -205,7 +233,7 @@ DDL = SchemaDDL(
     create_statements=CREATE_TABLE_STATEMENTS,
     index_statements=INDEX_STATEMENTS,
     # MySQL ships with the latest shape: every historic step is a no-op.
-    migrations={version: [] for version in range(1, 7)},
+    migrations={version: [] for version in range(1, 9)},
     rollback_statements=ROLLBACK_SQL,
 )
 """The MySQL/MariaDB DDL plan."""

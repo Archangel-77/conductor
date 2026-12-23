@@ -1,6 +1,6 @@
 # Conductor Examples
 
-Twelve runnable examples that demonstrate real-world Conductor patterns.
+Thirteen runnable examples that demonstrate real-world Conductor patterns.
 Each script is self-contained, uses the public API, and exits cleanly.
 
 | # | File | Demonstrates |
@@ -17,6 +17,7 @@ Each script is self-contained, uses the public API, and exits cleanly.
 | 10 | `10_circuit_breaker.py` | per-task-type circuit breaker (trip → skip → recover) |
 | 11 | `11_task_chaining.py` | task dependencies (`depends_on`: gate execution, block on failure) |
 | 12 | `12_distributed_tracing.py` | OpenTelemetry tracing (submit → execute in one trace, retry/DLQ events) |
+| 13 | `13_workflow_dag.py` | workflow DAGs (`submit_workflow`: fan-out, conditional skip, immutable versions) |
 
 Polyglot **reference client stubs** (Go/Rust/Node) for the gRPC service live in
 [`grpc/`](grpc/README.md).
@@ -114,7 +115,7 @@ advances to the next cron fire (UTC).  In production, run the scheduler
 continuously (`scheduler.run()`) — optionally embedded in a worker with
 `Worker(enable_scheduler=True)`.
 
-> Sections for examples **8–12** live in the numbered files themselves; this
+> Sections for examples **8–13** live in the numbered files themselves; this
 > page keeps the summary table above up to date.  Example 12 needs the tracing
 > extra: `pip install "conductor-task-queue[otel]"`.
 

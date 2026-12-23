@@ -65,7 +65,11 @@ class FakeQueries:
         self.workers: list[dict[str, Any]] = []
         self.dlq: list[dict[str, Any]] = []
         self.retries: list[dict[str, Any]] = []
+        self.workflows: list[dict[str, Any]] = []
+        self.workflow_tasks: dict[str, list[dict[str, Any]]] = {}
+        self.transitions: list[tuple[str, str]] = []
         self.select_tasks_calls: list[tuple[Any, ...]] = []
+        self.select_workflows_calls: list[tuple[Any, ...]] = []
 
     async def select_tasks(
         self,
@@ -106,6 +110,11 @@ class FakeQueries:
             if task["task_id"] == task_id and task["status"] in ("pending", "retrying"):
                 task["status"] = "cancelled"
                 return True
+        for tasks in self.workflow_tasks.values():
+            for task in tasks:
+                if task["task_id"] == task_id and task["status"] in ("pending", "retrying"):
+                    task["status"] = "cancelled"
+                    return True
         return False
 
     async def select_all_workers(self, limit: int, offset: int) -> list[dict[str, Any]]:
@@ -118,6 +127,54 @@ class FakeQueries:
         include_discarded: bool = False,
     ) -> list[dict[str, Any]]:
         return self.dlq
+
+    async def select_workflows(
+        self,
+        status: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+        *,
+        name: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        self.select_workflows_calls.append((status, limit, offset, name))
+        if status is not None and status not in {
+            "pending",
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+        }:
+            raise ValueError(f"Invalid workflow status '{status}'.")
+        items = list(self.workflows)
+        if status is not None:
+            items = [w for w in items if w["status"] == status]
+        if name is not None:
+            items = [w for w in items if w["name"] == name]
+        return items
+
+    async def select_workflow(self, workflow_id: str) -> Optional[dict[str, Any]]:
+        for workflow in self.workflows:
+            if workflow["workflow_id"] == workflow_id:
+                return workflow
+        return None
+
+    async def select_workflow_tasks(self, workflow_id: str) -> list[dict[str, Any]]:
+        return self.workflow_tasks.get(workflow_id, [])
+
+    async def transition_workflow_status(
+        self,
+        workflow_id: str,
+        status: str,
+    ) -> bool:
+        self.transitions.append((workflow_id, status))
+        for workflow in self.workflows:
+            if workflow["workflow_id"] != workflow_id:
+                continue
+            if workflow["status"] in ("completed", "failed", "cancelled"):
+                return False
+            workflow["status"] = status
+            return True
+        return False
 
 
 class FakeHealthChecker:
@@ -388,3 +445,160 @@ class TestAuth:
     def test_rejects_wrong_key(self, auth_client: TestClient) -> None:
         resp = auth_client.get("/api/health", headers={"X-API-Key": "wrong"})
         assert resp.status_code == 403
+
+
+# ===================================================================
+# Workflows endpoints
+# ===================================================================
+
+
+def workflow_dict(
+    workflow_id: str = "wf-1",
+    *,
+    name: str = "etl",
+    version: int = 1,
+    status: str = "pending",
+) -> dict[str, Any]:
+    """Build a minimal workflow dict shaped like a DB row."""
+    return {
+        "workflow_id": workflow_id,
+        "name": name,
+        "version": version,
+        "status": status,
+        "inputs": {"batch": "b1"},
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+    }
+
+
+def workflow_node_dict(
+    task_id: str,
+    node_name: str,
+    *,
+    status: str = "pending",
+    depends_on: Optional[list[str]] = None,
+    condition_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a minimal workflow task dict shaped like a DB row."""
+    row = task_dict(task_id, status)
+    row.update(
+        {
+            "node_name": node_name,
+            "task_type": node_name,
+            "depends_on": list(depends_on or []),
+            "condition_name": condition_name,
+            "workflow_id": "wf-1",
+        }
+    )
+    return row
+
+
+class TestWorkflowsEndpoint:
+    def test_list_workflows(self, client: TestClient, queries: FakeQueries) -> None:
+        queries.workflows = [
+            workflow_dict("wf-1", name="etl"),
+            workflow_dict("wf-2", name="etl", version=2, status="completed"),
+        ]
+        resp = client.get("/api/workflows")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body["items"]) == 2
+        assert body["limit"] == 10
+        assert body["offset"] == 0
+        assert queries.select_workflows_calls[-1] == (None, 10, 0, None)
+
+    def test_list_workflows_filters(self, client: TestClient, queries: FakeQueries) -> None:
+        queries.workflows = [
+            workflow_dict("wf-1", name="etl", status="completed"),
+            workflow_dict("wf-2", name="other", status="pending"),
+        ]
+        resp = client.get(
+            "/api/workflows",
+            params={"status": "completed", "name": "etl", "limit": 5, "offset": 2},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [w["workflow_id"] for w in body["items"]] == ["wf-1"]
+        assert queries.select_workflows_calls[-1] == ("completed", 5, 2, "etl")
+
+    def test_list_workflows_invalid_status(self, client: TestClient) -> None:
+        resp = client.get("/api/workflows", params={"status": "bogus"})
+        assert resp.status_code == 400
+
+    def test_workflow_detail(self, client: TestClient, queries: FakeQueries) -> None:
+        queries.workflows = [workflow_dict("wf-1")]
+        queries.workflow_tasks = {
+            "wf-1": [
+                workflow_node_dict("t-extract", "extract", status="completed"),
+                workflow_node_dict(
+                    "t-transform",
+                    "transform",
+                    depends_on=["t-extract"],
+                    condition_name="gate",
+                ),
+            ]
+        }
+        resp = client.get("/api/workflows/wf-1")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["workflow"]["workflow_id"] == "wf-1"
+        # Derived status: one completed + one pending -> pending.
+        assert body["workflow"]["status"] == "pending"
+        assert [n["node_name"] for n in body["nodes"]] == ["extract", "transform"]
+        assert body["nodes"][1]["depends_on"] == ["t-extract"]
+        assert body["nodes"][1]["depends_on_nodes"] == ["extract"]
+        assert body["nodes"][1]["condition_name"] == "gate"
+        assert body["edges"] == [{"from": "extract", "to": "transform"}]
+
+    def test_workflow_detail_derives_completed_status(
+        self, client: TestClient, queries: FakeQueries
+    ) -> None:
+        queries.workflows = [workflow_dict("wf-1", status="pending")]
+        queries.workflow_tasks = {
+            "wf-1": [
+                workflow_node_dict("t-a", "a", status="completed"),
+                workflow_node_dict("t-b", "b", status="cancelled"),
+            ]
+        }
+        resp = client.get("/api/workflows/wf-1")
+        assert resp.status_code == 200
+        assert resp.json()["workflow"]["status"] == "completed"
+
+    def test_workflow_detail_not_found(self, client: TestClient) -> None:
+        resp = client.get("/api/workflows/missing")
+        assert resp.status_code == 404
+
+    def test_cancel_workflow(self, client: TestClient, queries: FakeQueries) -> None:
+        queries.workflows = [workflow_dict("wf-1")]
+        queries.workflow_tasks = {
+            "wf-1": [
+                workflow_node_dict("t-a", "a", status="pending"),
+                workflow_node_dict("t-b", "b", status="retrying"),
+                workflow_node_dict("t-c", "c", status="completed"),
+            ]
+        }
+        resp = client.post("/api/workflows/wf-1/cancel")
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "cancelled"}
+        tasks = queries.workflow_tasks["wf-1"]
+        assert [t["status"] for t in tasks] == ["cancelled", "cancelled", "completed"]
+        assert queries.transitions == [("wf-1", "cancelled")]
+
+    def test_cancel_workflow_not_found(self, client: TestClient) -> None:
+        resp = client.post("/api/workflows/missing/cancel")
+        assert resp.status_code == 404
+
+    def test_cancel_workflow_terminal_conflict(
+        self, client: TestClient, queries: FakeQueries
+    ) -> None:
+        queries.workflows = [workflow_dict("wf-1")]
+        queries.workflow_tasks = {"wf-1": [workflow_node_dict("t-a", "a", status="completed")]}
+        resp = client.post("/api/workflows/wf-1/cancel")
+        assert resp.status_code == 409
+
+    def test_cancel_workflow_already_cancelled(
+        self, client: TestClient, queries: FakeQueries
+    ) -> None:
+        queries.workflows = [workflow_dict("wf-1", status="cancelled")]
+        resp = client.post("/api/workflows/wf-1/cancel")
+        assert resp.status_code == 409

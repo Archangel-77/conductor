@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import resource
 import statistics
 import sys
 import time
@@ -131,7 +130,57 @@ def _assert_avg_below(values: list[float], max_ms: float) -> float:
 
 
 def _rss_mb() -> float:
-    """Return the current process peak RSS in megabytes."""
+    """Return the current process peak RSS in megabytes.
+
+    Uses ``resource.getrusage`` on POSIX and ``ctypes`` (GetProcessMemoryInfo)
+    on Windows, where the ``resource`` module does not exist.
+    """
+    if sys.platform == "win32":
+        import ctypes
+
+        class _IOCTL_COUNTER64(ctypes.Structure):
+            _fields_ = [
+                ("High", ctypes.c_ulong),
+                ("Low", ctypes.c_long),
+            ]
+
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+
+        pmc = _PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(pmc)
+        psapi = ctypes.windll.psapi
+        psapi.GetProcessMemoryInfo.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+            ctypes.c_ulong,
+        ]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        ok = psapi.GetProcessMemoryInfo(
+            kernel32.GetCurrentProcess(),
+            ctypes.byref(pmc),
+            pmc.cb,
+        )
+        if ok:
+            return pmc.PeakWorkingSetSize / (1024.0 * 1024.0)
+        return 0.0
+
+    import resource
+
     ru = resource.getrusage(resource.RUSAGE_SELF)
     if sys.platform == "darwin":
         return ru.ru_maxrss / (1024.0 * 1024.0)  # bytes -> MB

@@ -59,3 +59,59 @@ class WorkerStatus:
     grpc_port: int
 
     def __init__(self, **_kwargs: Any) -> None: ...
+
+
+class WorkflowNodeDef:
+    name: str
+    handler: str
+    payload: bytes
+    depends_on: list[str]
+    route: str
+    priority: int
+    condition: str
+
+    def __init__(self, **_kwargs: Any) -> None: ...
+
+
+class WorkflowRequest:
+    name: str
+    nodes: list[WorkflowNodeDef]
+    inputs: bytes
+    version: int
+    traceparent: str
+
+    def __init__(self, **_kwargs: Any) -> None: ...
+
+
+class WorkflowIdRequest:
+    workflow_id: str
+
+    def __init__(self, **_kwargs: Any) -> None: ...
+
+
+class ListWorkflowsRequest:
+    status: str
+    name: str
+    limit: int
+    offset: int
+
+    def __init__(self, **_kwargs: Any) -> None: ...
+
+
+class WorkflowResponse:
+    workflow_id: str
+    name: str
+    version: int
+    status: str
+    inputs: bytes
+    nodes: bytes
+    error: str
+    traceparent: str
+
+    def __init__(self, **_kwargs: Any) -> None: ...
+
+
+class WorkflowListResponse:
+    workflows: list[WorkflowResponse]
+
+    def __init__(self, **_kwargs: Any) -> None: ...

@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS conductor_tasks (
     started_at      TIMESTAMPTZ,
     completed_at    TIMESTAMPTZ,
     traceparent     TEXT,
+    workflow_id     TEXT,
+    node_name       TEXT,
+    condition_name  TEXT,
 
     CONSTRAINT pk_tasks PRIMARY KEY (task_id),
     CONSTRAINT chk_task_status CHECK (
@@ -107,8 +110,27 @@ CREATE TABLE IF NOT EXISTS conductor_dead_letter (
     discard_reason  TEXT,
     discarded_at    TIMESTAMPTZ,
     traceparent     TEXT,
+    workflow_id     TEXT,
 
     CONSTRAINT pk_dead_letter PRIMARY KEY (task_id)
+);
+"""
+
+CREATE_WORKFLOWS_TABLE = """
+CREATE TABLE IF NOT EXISTS conductor_workflows (
+    workflow_id TEXT        NOT NULL,
+    name        TEXT        NOT NULL,
+    version     INTEGER     NOT NULL DEFAULT 1,
+    status      TEXT        NOT NULL DEFAULT 'pending',
+    inputs      JSONB       NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT pk_workflows PRIMARY KEY (workflow_id),
+    CONSTRAINT chk_workflow_status CHECK (
+        status IN ('pending', 'running', 'completed', 'failed', 'cancelled')
+    ),
+    CONSTRAINT chk_workflow_version CHECK (version >= 1)
 );
 """
 
@@ -136,6 +158,7 @@ CREATE_TABLE_STATEMENTS = [
     CREATE_RETRIES_TABLE,
     CREATE_DEAD_LETTER_TABLE,
     CREATE_RECURRING_TASKS_TABLE,
+    CREATE_WORKFLOWS_TABLE,
 ]
 
 # ---------------------------------------------------------------------------
@@ -214,6 +237,52 @@ MIGRATE_V5_TO_V6_SQL = [
 ]
 
 # ---------------------------------------------------------------------------
+# v6 → v7 migration
+# ---------------------------------------------------------------------------
+
+# Advanced workflows: a ``conductor_workflows`` table plus ``workflow_id`` /
+# ``node_name`` on tasks and the dead-letter table (DLQ retry restores
+# workflow membership, the v2 route/priority and v5 depends_on precedent).
+MIGRATE_V6_TO_V7_SQL = [
+    # The table itself is also in ``CREATE_TABLE_STATEMENTS`` (ship-at-latest,
+    # like the task/DLQ columns); ``IF NOT EXISTS`` keeps this idempotent.
+    """
+CREATE TABLE IF NOT EXISTS conductor_workflows (
+    workflow_id TEXT        NOT NULL,
+    name        TEXT        NOT NULL,
+    version     INTEGER     NOT NULL DEFAULT 1,
+    status      TEXT        NOT NULL DEFAULT 'pending',
+    inputs      JSONB       NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT pk_workflows PRIMARY KEY (workflow_id),
+    CONSTRAINT chk_workflow_status CHECK (
+        status IN ('pending', 'running', 'completed', 'failed', 'cancelled')
+    ),
+    CONSTRAINT chk_workflow_version CHECK (version >= 1)
+);
+""",
+    "CREATE INDEX IF NOT EXISTS idx_workflows_status" " ON conductor_workflows (status);",
+    "CREATE INDEX IF NOT EXISTS idx_workflows_name_version"
+    " ON conductor_workflows (name, version);",
+    "ALTER TABLE conductor_tasks" " ADD COLUMN IF NOT EXISTS workflow_id TEXT;",
+    "ALTER TABLE conductor_tasks" " ADD COLUMN IF NOT EXISTS node_name TEXT;",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_workflow" " ON conductor_tasks (workflow_id);",
+    "ALTER TABLE conductor_dead_letter" " ADD COLUMN IF NOT EXISTS workflow_id TEXT;",
+]
+
+# ---------------------------------------------------------------------------
+# v7 → v8 migration
+# ---------------------------------------------------------------------------
+
+# Conditional workflow nodes: the condition handler gating a node is stored
+# on its task row so a worker can evaluate it after an upstream node completes.
+MIGRATE_V7_TO_V8_SQL = [
+    "ALTER TABLE conductor_tasks" " ADD COLUMN IF NOT EXISTS condition_name TEXT;",
+]
+
+# ---------------------------------------------------------------------------
 # Indexes
 # ---------------------------------------------------------------------------
 
@@ -236,6 +305,14 @@ TASK_INDEXES = [
         " ON conductor_tasks"
         " (status, scheduled_for, priority DESC, created_at);"
     ),
+    # Workflow membership lookups (v7)
+    "CREATE INDEX IF NOT EXISTS idx_tasks_workflow" " ON conductor_tasks (workflow_id);",
+]
+
+WORKFLOW_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_workflows_status" " ON conductor_workflows (status);",
+    "CREATE INDEX IF NOT EXISTS idx_workflows_name_version"
+    " ON conductor_workflows (name, version);",
 ]
 
 WORKER_INDEXES = [
@@ -268,6 +345,7 @@ INDEX_STATEMENTS = [
     *RETRIES_INDEXES,
     *DEAD_LETTER_INDEXES,
     *RECURRING_INDEXES,
+    *WORKFLOW_INDEXES,
 ]
 
 # ---------------------------------------------------------------------------
@@ -275,6 +353,7 @@ INDEX_STATEMENTS = [
 # ---------------------------------------------------------------------------
 
 ROLLBACK_SQL = [
+    "DROP TABLE IF EXISTS conductor_workflows CASCADE;",
     "DROP TABLE IF EXISTS conductor_recurring_tasks CASCADE;",
     "DROP TABLE IF EXISTS conductor_dead_letter CASCADE;",
     "DROP TABLE IF EXISTS conductor_retries CASCADE;",
@@ -296,6 +375,8 @@ DDL = SchemaDDL(
         4: MIGRATE_V3_TO_V4_SQL,
         5: MIGRATE_V4_TO_V5_SQL,
         6: MIGRATE_V5_TO_V6_SQL,
+        7: MIGRATE_V6_TO_V7_SQL,
+        8: MIGRATE_V7_TO_V8_SQL,
     },
     rollback_statements=ROLLBACK_SQL,
 )

@@ -60,7 +60,7 @@ pytestmark = [
 class TestSchemaConstants:
 
     def test_schema_version(self) -> None:
-        assert SCHEMA_VERSION == 6
+        assert SCHEMA_VERSION == 8
 
     def test_version_table_sql(self) -> None:
         assert "conductor_version" in CREATE_VERSION_TABLE
@@ -95,10 +95,10 @@ class TestTableCreation:
             assert row is not None, f"Table '{table}' not found"
 
     async def test_version_tracked(self, db_pool: Any) -> None:
-        """The conductor_version table should record the latest version (6)."""
+        """The conductor_version table should record the latest version."""
         row = await db_pool.fetchrow("SELECT MAX(version) AS version FROM conductor_version")
         assert row is not None
-        assert row["version"] == 6
+        assert row["version"] == SCHEMA_VERSION
 
 
 # ===================================================================
@@ -297,7 +297,7 @@ class TestMigrationUpgrade:
         await schema_manager.ensure_schema()
 
         current = await schema_manager.get_current_version()
-        assert current == 6
+        assert current == SCHEMA_VERSION
 
         # Index is back
         row = await db_pool.fetchrow(
@@ -330,7 +330,7 @@ class TestMigrationUpgrade:
         await schema_manager.ensure_schema()
 
         current = await schema_manager.get_current_version()
-        assert current == 6
+        assert current == SCHEMA_VERSION
 
         # The new status is accepted by the migrated constraint
         result = await db_pool.execute(
@@ -355,7 +355,7 @@ class TestMigrationUpgrade:
         await schema_manager.ensure_schema()
 
         current = await schema_manager.get_current_version()
-        assert current == 6
+        assert current == SCHEMA_VERSION
 
         # The depends_on column exists and accepts a task with dependencies.
         rows = await db_pool.fetch(
@@ -375,10 +375,13 @@ class TestMigrationUpgrade:
 
     async def test_migrates_v5_to_v6(self, schema_manager: Any, db_pool: Any) -> None:
         """A v5 database gains the tracing ``traceparent`` columns."""
-        # Simulate a v5 database: drop the v6 columns and their version row.
+        # Simulate a v5 database: drop the v6/v7 columns and their version rows.
         await db_pool.execute("ALTER TABLE conductor_tasks DROP COLUMN IF EXISTS traceparent")
         await db_pool.execute("ALTER TABLE conductor_dead_letter DROP COLUMN IF EXISTS traceparent")
-        await db_pool.execute("DELETE FROM conductor_version WHERE version = 6")
+        await db_pool.execute("ALTER TABLE conductor_tasks DROP COLUMN IF EXISTS workflow_id")
+        await db_pool.execute("ALTER TABLE conductor_tasks DROP COLUMN IF EXISTS node_name")
+        await db_pool.execute("ALTER TABLE conductor_dead_letter DROP COLUMN IF EXISTS workflow_id")
+        await db_pool.execute("DELETE FROM conductor_version WHERE version >= 6")
 
         current = await schema_manager.get_current_version()
         assert current == 5
@@ -387,7 +390,7 @@ class TestMigrationUpgrade:
         await schema_manager.ensure_schema()
 
         current = await schema_manager.get_current_version()
-        assert current == 6
+        assert current == SCHEMA_VERSION
 
         # Both tables carry the column again and it round-trips.
         for table in ("conductor_tasks", "conductor_dead_letter"):
@@ -412,3 +415,38 @@ class TestMigrationUpgrade:
         )
         assert row is not None
         assert row["traceparent"] == traceparent
+
+    async def test_migrates_v7_to_v8(self, schema_manager: Any, db_pool: Any) -> None:
+        """A v7 database gains the workflow ``condition_name`` column."""
+        # Simulate a v7 database: drop the v8 column and its version row.
+        await db_pool.execute("ALTER TABLE conductor_tasks DROP COLUMN IF EXISTS condition_name")
+        await db_pool.execute("DELETE FROM conductor_version WHERE version = 8")
+
+        current = await schema_manager.get_current_version()
+        assert current == 7
+
+        # Upgrade back to the latest version.
+        await schema_manager.ensure_schema()
+
+        current = await schema_manager.get_current_version()
+        assert current == SCHEMA_VERSION
+
+        rows = await db_pool.fetch(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'conductor_tasks' AND column_name = 'condition_name'"
+        )
+        assert rows
+
+        await db_pool.execute(
+            "INSERT INTO conductor_tasks (task_id, task_type, status, condition_name) "
+            "VALUES ($1, $2, 'pending', $3)",
+            "v7-migrated-condition",
+            "test",
+            "should_run",
+        )
+        row = await db_pool.fetchrow(
+            "SELECT condition_name FROM conductor_tasks WHERE task_id = $1",
+            "v7-migrated-condition",
+        )
+        assert row is not None
+        assert row["condition_name"] == "should_run"

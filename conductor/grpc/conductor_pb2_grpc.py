@@ -9,7 +9,7 @@ import warnings
 
 from . import conductor_pb2 as conductor__pb2
 
-GRPC_GENERATED_VERSION = '1.83.0'
+GRPC_GENERATED_VERSION = '1.86.1'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 
@@ -63,6 +63,26 @@ class ConductorWorkerStub:
                 request_serializer=conductor__pb2.StatusRequest.SerializeToString,
                 response_deserializer=conductor__pb2.WorkerStatus.FromString,
                 _registered_method=True)
+        self.SubmitWorkflow = channel.unary_unary(
+                '/conductor.ConductorWorker/SubmitWorkflow',
+                request_serializer=conductor__pb2.WorkflowRequest.SerializeToString,
+                response_deserializer=conductor__pb2.WorkflowResponse.FromString,
+                _registered_method=True)
+        self.GetWorkflow = channel.unary_unary(
+                '/conductor.ConductorWorker/GetWorkflow',
+                request_serializer=conductor__pb2.WorkflowIdRequest.SerializeToString,
+                response_deserializer=conductor__pb2.WorkflowResponse.FromString,
+                _registered_method=True)
+        self.ListWorkflows = channel.unary_unary(
+                '/conductor.ConductorWorker/ListWorkflows',
+                request_serializer=conductor__pb2.ListWorkflowsRequest.SerializeToString,
+                response_deserializer=conductor__pb2.WorkflowListResponse.FromString,
+                _registered_method=True)
+        self.CancelWorkflow = channel.unary_unary(
+                '/conductor.ConductorWorker/CancelWorkflow',
+                request_serializer=conductor__pb2.WorkflowIdRequest.SerializeToString,
+                response_deserializer=conductor__pb2.WorkflowResponse.FromString,
+                _registered_method=True)
 
 
 class ConductorWorkerServicer:
@@ -101,6 +121,34 @@ class ConductorWorkerServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SubmitWorkflow(self, request, context):
+        """Submit a workflow (DAG of nodes) into the queue.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetWorkflow(self, request, context):
+        """Fetch one workflow with its nodes and their statuses.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListWorkflows(self, request, context):
+        """List workflows, newest first (optionally filtered by status/name).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CancelWorkflow(self, request, context):
+        """Cancel a workflow's pending/retrying tasks.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ConductorWorkerServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -118,6 +166,26 @@ def add_ConductorWorkerServicer_to_server(servicer, server):
                     servicer.GetWorkerStatus,
                     request_deserializer=conductor__pb2.StatusRequest.FromString,
                     response_serializer=conductor__pb2.WorkerStatus.SerializeToString,
+            ),
+            'SubmitWorkflow': grpc.unary_unary_rpc_method_handler(
+                    servicer.SubmitWorkflow,
+                    request_deserializer=conductor__pb2.WorkflowRequest.FromString,
+                    response_serializer=conductor__pb2.WorkflowResponse.SerializeToString,
+            ),
+            'GetWorkflow': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetWorkflow,
+                    request_deserializer=conductor__pb2.WorkflowIdRequest.FromString,
+                    response_serializer=conductor__pb2.WorkflowResponse.SerializeToString,
+            ),
+            'ListWorkflows': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListWorkflows,
+                    request_deserializer=conductor__pb2.ListWorkflowsRequest.FromString,
+                    response_serializer=conductor__pb2.WorkflowListResponse.SerializeToString,
+            ),
+            'CancelWorkflow': grpc.unary_unary_rpc_method_handler(
+                    servicer.CancelWorkflow,
+                    request_deserializer=conductor__pb2.WorkflowIdRequest.FromString,
+                    response_serializer=conductor__pb2.WorkflowResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -211,6 +279,114 @@ class ConductorWorker:
             '/conductor.ConductorWorker/GetWorkerStatus',
             conductor__pb2.StatusRequest.SerializeToString,
             conductor__pb2.WorkerStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubmitWorkflow(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/conductor.ConductorWorker/SubmitWorkflow',
+            conductor__pb2.WorkflowRequest.SerializeToString,
+            conductor__pb2.WorkflowResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetWorkflow(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/conductor.ConductorWorker/GetWorkflow',
+            conductor__pb2.WorkflowIdRequest.SerializeToString,
+            conductor__pb2.WorkflowResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListWorkflows(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/conductor.ConductorWorker/ListWorkflows',
+            conductor__pb2.ListWorkflowsRequest.SerializeToString,
+            conductor__pb2.WorkflowListResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CancelWorkflow(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/conductor.ConductorWorker/CancelWorkflow',
+            conductor__pb2.WorkflowIdRequest.SerializeToString,
+            conductor__pb2.WorkflowResponse.FromString,
             options,
             channel_credentials,
             insecure,

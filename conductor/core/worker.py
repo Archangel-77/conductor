@@ -34,6 +34,7 @@ from conductor.core.models import (
     Task,
     TaskStatus,
     WorkerStatus,
+    WorkflowStatus,
     generate_task_id,
     get_hostname,
     utc_now,
@@ -44,7 +45,7 @@ from conductor.circuit_breaker import (
     CircuitBreakerRegistry,
     CircuitState,
 )
-from conductor.core.queue import _task_to_db_dict
+from conductor.core.queue import TaskQueue, _derive_workflow_status, _task_to_db_dict
 from conductor.db.connection import DatabasePool
 from conductor.db.queries import QueryBuilder
 from conductor.db.schema import SchemaManager
@@ -54,7 +55,9 @@ from conductor.observability.metrics import (
     inc_tasks_failed,
     inc_tasks_rejected,
     inc_tasks_retried,
+    inc_workflows,
     observe_task_duration,
+    observe_workflow_duration,
     set_circuit_breaker_open,
 )
 from conductor.observability.health import HealthChecker
@@ -189,6 +192,9 @@ class Worker:
 
         # Handler registry: task_type -> HandlerFunc
         self._handlers: dict[str, HandlerFunc] = {}
+
+        # TaskQueue facade sharing this worker's pool (workflow RPCs).
+        self._workflow_task_queue: Optional[TaskQueue] = None
 
         # Concurrency
         self._semaphore: Optional[asyncio.Semaphore] = None
@@ -528,6 +534,20 @@ class Worker:
         """
         return self._handlers.get(task_type)
 
+    def _workflow_queue(self) -> TaskQueue:
+        """Return a ``TaskQueue`` facade sharing this worker's pool.
+
+        Used by the gRPC workflow RPCs.  The worker keeps ownership of the
+        pool, so the facade never closes it.
+        """
+        if self._workflow_task_queue is None:
+            self._workflow_task_queue = TaskQueue(
+                self._database_url,
+                pool=self._pool,
+                log_level=self._log_level,
+            )
+        return self._workflow_task_queue
+
     def has_handler(self, task_type: str) -> bool:
         """Return whether a handler is registered for *task_type*."""
         return task_type in self._handlers
@@ -835,6 +855,11 @@ class Worker:
             },
         )
 
+        # A workflow node reached a terminal-satisfied state: evaluate the
+        # conditions of its direct dependents, then refresh the workflow.
+        await self._evaluate_dependent_conditions(task)
+        await self._refresh_workflow_status(task.workflow_id)
+
     # ------------------------------------------------------------------
     # Circuit breaker helpers
     # ------------------------------------------------------------------
@@ -947,6 +972,7 @@ class Worker:
                     "priority": task.priority,
                     "depends_on": task.depends_on,
                     "traceparent": task.traceparent,
+                    "workflow_id": task.workflow_id,
                     "moved_at": now,
                 }
             )
@@ -962,6 +988,7 @@ class Worker:
 
             # Tasks that depend on this one can never run — mark them blocked.
             await self._propagate_terminal_dependency(task.task_id)
+            await self._refresh_workflow_status(task.workflow_id)
 
             logger.warning(
                 "Task %s (%s) moved to DLQ after %d attempts. Last error: %s",
@@ -1016,6 +1043,263 @@ class Worker:
             if seen:
                 active.set_attribute("blocked.count", len(seen))
                 active.set_attribute("blocked.task_ids", sorted(seen))
+
+    async def _evaluate_dependent_conditions(self, task: Task) -> None:
+        """Evaluate conditions of the direct dependents of a workflow node.
+
+        Called after a node reaches a terminal-satisfied state (it completed,
+        or was itself skipped).  Every pending dependent whose dependencies
+        are all satisfied and that declares a condition handler is evaluated:
+
+        * truthy result — the node stays pending and is claimed normally;
+        * falsy result — the node is skipped (marked ``cancelled`` with
+          ``condition '<name>' was false``) and its own dependents are
+          evaluated in turn;
+        * raising or unregistered condition handler — the node is marked
+          ``blocked`` (and its dependents are blocked transitively).
+
+        The loop is bounded to protect against pathological chains.
+
+        Args:
+            task: The workflow node that just reached a terminal-satisfied
+                state.
+        """
+        workflow_id = task.workflow_id
+        node_name = task.node_name
+        if not workflow_id or not node_name:
+            return
+        queries = self._queries
+        assert queries is not None
+
+        workflow_row = await queries.select_workflow(workflow_id)
+        if workflow_row is None:
+            return
+        inputs = workflow_row.get("inputs") or {}
+        rows = await queries.select_workflow_tasks(workflow_id)
+        by_name: dict[str, dict[str, Any]] = {}
+        by_task: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            row_name = row.get("node_name")
+            if row_name:
+                by_name[str(row_name)] = row
+            by_task[str(row["task_id"])] = row
+        if node_name not in by_name:
+            return
+
+        frontier = [node_name]
+        evaluated: set[str] = set()
+        for _ in range(200):
+            next_frontier: list[str] = []
+            for current_name in frontier:
+                current = by_name.get(current_name)
+                if current is None:
+                    continue
+                for dependent in rows:
+                    dep_name = dependent.get("node_name")
+                    if not dep_name or dep_name in evaluated:
+                        continue
+                    condition = dependent.get("condition_name")
+                    if not condition:
+                        continue
+                    deps = [str(d) for d in (dependent.get("depends_on") or [])]
+                    if current["task_id"] not in deps:
+                        continue
+                    if dependent.get("status") != "pending":
+                        continue
+                    # Only evaluate once every dependency is satisfied, so the
+                    # condition handler sees all upstream results.
+                    dep_rows = [by_task[d] for d in deps if d in by_task]
+                    if len(dep_rows) != len(deps) or any(
+                        r.get("status") not in ("completed", "cancelled") for r in dep_rows
+                    ):
+                        continue
+                    evaluated.add(str(dep_name))
+                    outcome = await self._evaluate_condition(
+                        workflow_id=workflow_id,
+                        inputs=inputs,
+                        dependent=dependent,
+                        dependency_rows=dep_rows,
+                    )
+                    if outcome == "skip":
+                        dependent["status"] = "cancelled"
+                        next_frontier.append(str(dep_name))
+            if not next_frontier:
+                break
+            frontier = next_frontier
+
+    async def _evaluate_condition(
+        self,
+        *,
+        workflow_id: str,
+        inputs: dict[str, Any],
+        dependent: dict[str, Any],
+        dependency_rows: list[dict[str, Any]],
+    ) -> str:
+        """Evaluate one node's condition handler.
+
+        The handler is called with a dict payload::
+
+            {
+                "workflow_id": "...",
+                "node": "<dependent node name>",
+                "inputs": {...},                 # workflow-level inputs
+                "payload": {...},                # inputs + node payload
+                "upstream": {"<node>": {...}},   # direct dependency results
+            }
+
+        Its return value is interpreted as a boolean: truthy runs the node,
+        falsy (including ``None``) skips it so it is marked ``cancelled``.
+
+        Args:
+            workflow_id: The workflow the node belongs to.
+            inputs: The workflow-level inputs.
+            dependent: The pending dependent task row.
+            dependency_rows: The rows of the dependent node's dependencies.
+
+        Returns:
+            ``"run"`` (condition true), ``"skip"`` (node cancelled) or
+            ``"blocked"`` (condition handler missing or raised).
+        """
+        queries = self._queries
+        assert queries is not None
+        condition_name = str(dependent["condition_name"])
+        node_name = str(dependent.get("node_name") or "")
+
+        upstream: dict[str, Any] = {}
+        for dep_row in dependency_rows:
+            dep_node = dep_row.get("node_name")
+            if dep_node:
+                upstream[str(dep_node)] = dep_row.get("result")
+        condition_payload: dict[str, Any] = {
+            "workflow_id": workflow_id,
+            "node": node_name,
+            "inputs": inputs,
+            "payload": dependent.get("payload") or {},
+            "upstream": upstream,
+        }
+
+        with tracing.span(
+            tracing.SPAN_WORKFLOW_NODE_SKIP,
+            attributes={
+                tracing.ATTR_WORKFLOW_ID: workflow_id,
+                tracing.ATTR_WORKFLOW_NODE: node_name,
+            },
+        ) as active:
+            handler = self._handlers.get(condition_name)
+            if handler is None:
+                error = f"condition handler '{condition_name}' is not registered"
+                tracing.record_error(error)
+                active.set_attribute("workflow.condition", condition_name)
+                await self._block_condition_failure(dependent, error)
+                return "blocked"
+
+            result, condition_exc = await _call_handler(handler, condition_payload)
+            if condition_exc is not None:
+                error = f"condition '{condition_name}' failed: {condition_exc}"
+                tracing.record_error(str(condition_exc), condition_exc)
+                active.set_attribute("workflow.condition", condition_name)
+                await self._block_condition_failure(dependent, error)
+                return "blocked"
+
+            active.set_attribute("workflow.condition", condition_name)
+            if bool(result):
+                active.set_attribute("workflow.condition.result", True)
+                return "run"
+
+            reason = f"condition '{condition_name}' was false"
+            skipped = await queries.skip_node_task(str(dependent["task_id"]), reason)
+            if not skipped:
+                # Already handled (idempotent re-evaluation): no double write.
+                return "run"
+            active.set_attribute("workflow.condition.result", False)
+            tracing.add_event(
+                "workflow.node.skip",
+                {
+                    tracing.ATTR_WORKFLOW_NODE: node_name,
+                    "workflow.condition": condition_name,
+                },
+            )
+            logger.info(
+                "Workflow node '%s' skipped: %s.",
+                node_name,
+                reason,
+                extra={
+                    "workflow_id": workflow_id,
+                    "node_name": node_name,
+                    "condition": condition_name,
+                },
+            )
+            return "skip"
+
+    async def _block_condition_failure(
+        self,
+        dependent: dict[str, Any],
+        error_message: str,
+    ) -> None:
+        """Mark a workflow node ``blocked`` after a failed condition check.
+
+        Args:
+            dependent: The pending dependent task row.
+            error_message: Message stored on the blocked task.
+        """
+        queries = self._queries
+        assert queries is not None
+        task_id = str(dependent["task_id"])
+        blocked = await queries.mark_task_blocked(task_id, error_message)
+        if not blocked:
+            return
+        dependent["status"] = "blocked"
+        logger.warning(
+            "Workflow node '%s' (%s) blocked: %s.",
+            dependent.get("node_name"),
+            task_id,
+            error_message,
+            extra={
+                "workflow_id": dependent.get("workflow_id"),
+                "node_name": dependent.get("node_name"),
+                "error": error_message,
+            },
+        )
+        await self._propagate_terminal_dependency(task_id)
+
+    async def _refresh_workflow_status(self, workflow_id: Optional[str]) -> None:
+        """Persist the derived workflow status and record terminal metrics.
+
+        Workers refresh the stored status after every terminal task event so
+        ``list_workflows(status=...)`` and the dashboard stay accurate;
+        ``TaskQueue.get_workflow`` still derives the status on read.  Terminal
+        statuses are final: the guarded transition means concurrent workers
+        record the terminal metric exactly once.
+
+        Args:
+            workflow_id: The workflow to refresh (``None`` for plain tasks).
+        """
+        if not workflow_id:
+            return
+        queries = self._queries
+        assert queries is not None
+        rows = await queries.select_workflow_tasks(workflow_id)
+        if not rows:
+            return
+        derived = _derive_workflow_status(rows)
+        if derived == WorkflowStatus.CANCELLED:
+            return
+        transitioned = await queries.transition_workflow_status(workflow_id, derived.value)
+        if not transitioned:
+            return
+        if derived in (WorkflowStatus.COMPLETED, WorkflowStatus.FAILED):
+            inc_workflows(derived.value)
+            workflow_row = await queries.select_workflow(workflow_id)
+            created_at = workflow_row.get("created_at") if workflow_row else None
+            if isinstance(created_at, datetime):
+                elapsed = (utc_now() - created_at).total_seconds()
+                observe_workflow_duration(max(0.0, elapsed))
+            logger.info(
+                "Workflow %s finished with status %s.",
+                workflow_id,
+                derived.value,
+                extra={"workflow_id": workflow_id, "status": derived.value},
+            )
 
     async def _update_status(
         self,
@@ -1286,7 +1570,8 @@ class Worker:
             - ``registered_handlers`` — list of registered task types
             - ``connected`` — whether the database is connected
             - ``grpc_enabled`` — whether a gRPC server is configured
-            - ``grpc_port`` — the configured gRPC port
+            - ``grpc_port`` — the bound gRPC port (the configured port when
+              the server is not running)
             - ``grpc_serving`` — whether the gRPC server is currently up
             - ``api_enabled`` — whether a dashboard server is configured
             - ``api_port`` — the configured dashboard port
@@ -1318,7 +1603,9 @@ class Worker:
             "registered_handlers": list(self._handlers.keys()),
             "connected": self.is_connected,
             "grpc_enabled": self._grpc_enabled,
-            "grpc_port": self._grpc_port,
+            "grpc_port": (
+                self._grpc_server.port if self._grpc_server is not None else self._grpc_port
+            ),
             "grpc_serving": (
                 self._grpc_server.is_serving if self._grpc_server is not None else False
             ),

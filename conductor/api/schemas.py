@@ -37,8 +37,24 @@ class DlqListResponse(BaseModel):
     offset: int
 
 
+class WorkflowListResponse(BaseModel):
+    """Paginated workflow listing response."""
+
+    items: list[dict[str, Any]]
+    limit: int
+    offset: int
+
+
+class WorkflowDetailResponse(BaseModel):
+    """Workflow detail: the workflow row, its nodes and the DAG edges."""
+
+    workflow: dict[str, Any]
+    nodes: list[dict[str, Any]]
+    edges: list[dict[str, Any]]
+
+
 class CancelResponse(BaseModel):
-    """Response for cancelling a task."""
+    """Response for cancelling a task or workflow."""
 
     status: str
 

@@ -41,5 +41,9 @@ export const api = {
   listDlq: (params) => request(`/dlq${qs(params)}`),
   retryDlq: (id) => request(`/dlq/${encodeURIComponent(id)}/retry`, { method: "POST" }),
   discardDlq: (id) => request(`/dlq/${encodeURIComponent(id)}/discard`, { method: "POST" }),
+  listWorkflows: (params) => request(`/workflows${qs(params)}`),
+  getWorkflow: (id) => request(`/workflows/${encodeURIComponent(id)}`),
+  cancelWorkflow: (id) =>
+    request(`/workflows/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   health: () => request("/health"),
 };

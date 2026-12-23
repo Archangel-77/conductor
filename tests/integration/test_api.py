@@ -102,6 +102,7 @@ async def _cleanup(server: Any) -> Any:
             await pool.execute("DELETE FROM conductor_tasks")
             await pool.execute("DELETE FROM conductor_workers")
             await pool.execute("DELETE FROM conductor_recurring_tasks")
+            await pool.execute("DELETE FROM conductor_workflows")
 
     await truncate()
     yield
@@ -345,3 +346,77 @@ class TestDlqEndpoint:
     async def test_dlq_retry_not_found(self, client: Any) -> None:
         resp = await client.post("/api/dlq/missing/retry")
         assert resp.status_code == 404
+
+
+# ===================================================================
+# Workflows
+# ===================================================================
+
+
+class TestWorkflowsEndpoint:
+
+    async def test_list_detail_and_cancel_workflow(self, client: Any, server: Any) -> None:
+        from conductor.core.models import utc_now
+
+        queries = server._queries
+        now = utc_now()
+        await queries.insert_workflow(
+            {
+                "workflow_id": "api-wf-1",
+                "name": "etl",
+                "version": 1,
+                "status": "pending",
+                "inputs": {"batch": "b1"},
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        await queries.insert_task(
+            _task_dict(
+                "api-wf-t1",
+                status="completed",
+                workflow_id="api-wf-1",
+                node_name="extract",
+            )
+        )
+        await queries.insert_task(
+            _task_dict(
+                "api-wf-t2",
+                status="pending",
+                workflow_id="api-wf-1",
+                node_name="load",
+                depends_on=["api-wf-t1"],
+            )
+        )
+
+        resp = await client.get("/api/workflows")
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert [w["workflow_id"] for w in items] == ["api-wf-1"]
+
+        resp = await client.get("/api/workflows", params={"name": "etl", "status": "pending"})
+        assert len(resp.json()["items"]) == 1
+
+        resp = await client.get("/api/workflows/api-wf-1")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["workflow"]["workflow_id"] == "api-wf-1"
+        nodes = {n["node_name"]: n for n in body["nodes"]}
+        assert nodes["load"]["depends_on"] == ["api-wf-t1"]
+        assert nodes["load"]["depends_on_nodes"] == ["extract"]
+        assert body["edges"] == [{"from": "extract", "to": "load"}]
+
+        resp = await client.post("/api/workflows/api-wf-1/cancel")
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "cancelled"}
+
+        row = await queries.select_workflow("api-wf-1")
+        assert row is not None
+        assert row["status"] == "cancelled"
+        task = await queries.select_task("api-wf-t2")
+        assert task is not None
+        assert task["status"] == "cancelled"
+
+    async def test_workflow_endpoints_not_found(self, client: Any) -> None:
+        assert (await client.get("/api/workflows/missing")).status_code == 404
+        assert (await client.post("/api/workflows/missing/cancel")).status_code == 404

@@ -235,6 +235,7 @@ class DeadLetterQueue:
                 "started_at": None,
                 "completed_at": None,
                 "traceparent": dlq_row.get("traceparent"),
+                "workflow_id": dlq_row.get("workflow_id"),
             }
             await self._query.insert_task(task_dict)
 

@@ -26,8 +26,9 @@ from typing import Any, Optional
 import grpc
 import grpc.aio as grpc_aio
 
-from conductor.core.models import TaskStatus, generate_task_id
+from conductor.core.models import TaskStatus, Workflow, generate_task_id
 from conductor.core.worker import Worker, _call_handler
+from conductor.exceptions import TaskError
 from conductor.grpc import conductor_pb2, conductor_pb2_grpc
 from conductor.observability import tracing
 
@@ -212,6 +213,191 @@ class ConductorWorkerServicer:
             registered_handlers=status["registered_handlers"],
             grpc_enabled=status.get("grpc_enabled", False),
             grpc_port=status.get("grpc_port", 0),
+        )
+
+    # ------------------------------------------------------------------
+    # Workflow RPCs
+    # ------------------------------------------------------------------
+
+    async def SubmitWorkflow(
+        self,
+        request: conductor_pb2.WorkflowRequest,
+        context: Any,
+    ) -> conductor_pb2.WorkflowResponse:
+        """Submit a workflow (DAG of nodes) into the queue."""
+        name = request.name
+        if not name or not name.strip():
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "name must not be empty",
+            )
+
+        inputs: dict[str, Any] = {}
+        try:
+            inputs = json.loads(request.inputs.decode("utf-8")) if request.inputs else {}
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"inputs must be JSON-encoded bytes: {exc}",
+            )
+        if not isinstance(inputs, dict):
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "inputs must decode to a JSON object",
+            )
+
+        workflow = Workflow(name, version=request.version if request.version > 0 else 1)
+        for node_def in request.nodes:
+            node_payload: dict[str, Any] = {}
+            try:
+                node_payload = (
+                    json.loads(node_def.payload.decode("utf-8")) if node_def.payload else {}
+                )
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"node '{node_def.name}' payload must be JSON-encoded bytes: {exc}",
+                )
+            if not isinstance(node_payload, dict):
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"node '{node_def.name}' payload must decode to a JSON object",
+                )
+            try:
+                workflow.add_task(
+                    node_def.name,
+                    node_def.handler or None,
+                    payload=node_payload,
+                    depends_on=list(node_def.depends_on),
+                    route=node_def.route or "default",
+                    priority=node_def.priority,
+                    condition=node_def.condition or None,
+                )
+            except TaskError as exc:
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+
+        queue = self._worker._workflow_queue()
+        workflow_id = ""
+        try:
+            workflow_id = await queue.submit_workflow(workflow, inputs=inputs or None)
+        except (TaskError, ValueError) as exc:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+
+        fetched = await queue.get_workflow(workflow_id)
+        return self._workflow_response(fetched, workflow_id=workflow_id)
+
+    async def GetWorkflow(
+        self,
+        request: conductor_pb2.WorkflowIdRequest,
+        context: Any,
+    ) -> conductor_pb2.WorkflowResponse:
+        """Fetch one workflow with its nodes and their statuses."""
+        workflow_id = request.workflow_id
+        if not workflow_id or not workflow_id.strip():
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "workflow_id must not be empty",
+            )
+
+        queue = self._worker._workflow_queue()
+        workflow = await queue.get_workflow(workflow_id)
+        if workflow is None:
+            await context.abort(
+                grpc.StatusCode.NOT_FOUND,
+                f"Workflow '{workflow_id}' not found",
+            )
+        response = self._workflow_response(workflow, workflow_id=workflow_id)
+        if workflow is None:
+            return response
+
+        task_rows = await queue._query.select_workflow_tasks(workflow_id)
+        node_name_by_task: dict[str, str] = {
+            str(row["task_id"]): str(row.get("node_name") or row.get("task_type") or "")
+            for row in task_rows
+        }
+        nodes: list[dict[str, Any]] = []
+        for row in task_rows:
+            task_id = str(row["task_id"])
+            deps = [str(d) for d in (row.get("depends_on") or [])]
+            nodes.append(
+                {
+                    "name": node_name_by_task[task_id],
+                    "task_id": task_id,
+                    "task_type": row.get("task_type"),
+                    "status": row.get("status"),
+                    "depends_on": [node_name_by_task.get(d, d) for d in deps],
+                    "condition": row.get("condition_name"),
+                    "attempt": row.get("attempt"),
+                    "error_message": row.get("error_message"),
+                    "result": row.get("result"),
+                }
+            )
+        response.nodes = json.dumps(nodes, default=str).encode("utf-8")
+        return response
+
+    async def ListWorkflows(
+        self,
+        request: conductor_pb2.ListWorkflowsRequest,
+        context: Any,
+    ) -> conductor_pb2.WorkflowListResponse:
+        """List workflows, newest first (optionally filtered)."""
+        queue = self._worker._workflow_queue()
+        limit = request.limit if request.limit > 0 else 50
+        offset = request.offset if request.offset > 0 else 0
+        workflows: list[Workflow] = []
+        try:
+            workflows = await queue.list_workflows(
+                status=request.status or None,
+                limit=limit,
+                offset=offset,
+                name=request.name or None,
+            )
+        except ValueError as exc:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        return conductor_pb2.WorkflowListResponse(
+            workflows=[self._workflow_response(workflow) for workflow in workflows]
+        )
+
+    async def CancelWorkflow(
+        self,
+        request: conductor_pb2.WorkflowIdRequest,
+        context: Any,
+    ) -> conductor_pb2.WorkflowResponse:
+        """Cancel a workflow's pending/retrying tasks."""
+        workflow_id = request.workflow_id
+        if not workflow_id or not workflow_id.strip():
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "workflow_id must not be empty",
+            )
+
+        queue = self._worker._workflow_queue()
+        try:
+            await queue.cancel_workflow(workflow_id)
+        except TaskError as exc:
+            await context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
+
+        workflow = await queue.get_workflow(workflow_id)
+        return self._workflow_response(workflow, workflow_id=workflow_id)
+
+    def _workflow_response(
+        self,
+        workflow: Optional[Workflow],
+        *,
+        workflow_id: str = "",
+    ) -> conductor_pb2.WorkflowResponse:
+        """Convert a ``Workflow`` model into a ``WorkflowResponse``."""
+        if workflow is None:
+            return conductor_pb2.WorkflowResponse(
+                workflow_id=workflow_id,
+                error=f"Workflow '{workflow_id}' not found",
+            )
+        return conductor_pb2.WorkflowResponse(
+            workflow_id=workflow.workflow_id,
+            name=workflow.name,
+            version=workflow.version,
+            status=workflow.status.value,
+            inputs=json.dumps(workflow.inputs, default=str).encode("utf-8"),
         )
 
 

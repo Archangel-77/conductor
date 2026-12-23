@@ -63,6 +63,9 @@ CREATE TABLE IF NOT EXISTS conductor_tasks (
     started_at      TEXT,
     completed_at    TEXT,
     traceparent     TEXT,
+    workflow_id     TEXT,
+    node_name       TEXT,
+    condition_name  TEXT,
 
     CONSTRAINT pk_tasks PRIMARY KEY (task_id),
     CONSTRAINT chk_task_status CHECK (
@@ -130,6 +133,7 @@ CREATE TABLE IF NOT EXISTS conductor_dead_letter (
     discard_reason  TEXT,
     discarded_at    TEXT,
     traceparent     TEXT,
+    workflow_id     TEXT,
 
     CONSTRAINT pk_dead_letter PRIMARY KEY (task_id)
 );
@@ -153,12 +157,31 @@ CREATE TABLE IF NOT EXISTS conductor_recurring_tasks (
 );
 """
 
+CREATE_WORKFLOWS_TABLE = f"""
+CREATE TABLE IF NOT EXISTS conductor_workflows (
+    workflow_id TEXT    NOT NULL,
+    name        TEXT    NOT NULL,
+    version     INTEGER NOT NULL DEFAULT 1,
+    status      TEXT    NOT NULL DEFAULT 'pending',
+    inputs      TEXT    NOT NULL DEFAULT '{{}}',
+    created_at  TEXT    NOT NULL {NOW},
+    updated_at  TEXT    NOT NULL {NOW},
+
+    CONSTRAINT pk_workflows PRIMARY KEY (workflow_id),
+    CONSTRAINT chk_workflow_status CHECK (
+        status IN ('pending', 'running', 'completed', 'failed', 'cancelled')
+    ),
+    CONSTRAINT chk_workflow_version CHECK (version >= 1)
+);
+"""
+
 CREATE_TABLE_STATEMENTS = [
     CREATE_TASKS_TABLE,
     CREATE_WORKERS_TABLE,
     CREATE_RETRIES_TABLE,
     CREATE_DEAD_LETTER_TABLE,
     CREATE_RECURRING_TASKS_TABLE,
+    CREATE_WORKFLOWS_TABLE,
 ]
 
 TASK_INDEXES = [
@@ -173,6 +196,13 @@ TASK_INDEXES = [
         "CREATE INDEX IF NOT EXISTS idx_tasks_polling"
         " ON conductor_tasks (status, scheduled_for, priority DESC, created_at);"
     ),
+    "CREATE INDEX IF NOT EXISTS idx_tasks_workflow" " ON conductor_tasks (workflow_id);",
+]
+
+WORKFLOW_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_workflows_status" " ON conductor_workflows (status);",
+    "CREATE INDEX IF NOT EXISTS idx_workflows_name_version"
+    " ON conductor_workflows (name, version);",
 ]
 
 WORKER_INDEXES = [
@@ -208,9 +238,11 @@ INDEX_STATEMENTS = [
     *RETRIES_INDEXES,
     *DEAD_LETTER_INDEXES,
     *RECURRING_INDEXES,
+    *WORKFLOW_INDEXES,
 ]
 
 ROLLBACK_SQL = [
+    "DROP TABLE IF EXISTS conductor_workflows;",
     "DROP TABLE IF EXISTS conductor_recurring_tasks;",
     "DROP TABLE IF EXISTS conductor_dead_letter;",
     "DROP TABLE IF EXISTS conductor_retries;",
@@ -226,7 +258,7 @@ DDL = SchemaDDL(
     create_statements=CREATE_TABLE_STATEMENTS,
     index_statements=INDEX_STATEMENTS,
     # SQLite ships with the latest shape: every historic step is a no-op.
-    migrations={version: [] for version in range(1, 7)},
+    migrations={version: [] for version in range(1, 9)},
     rollback_statements=ROLLBACK_SQL,
 )
 """The SQLite DDL plan."""

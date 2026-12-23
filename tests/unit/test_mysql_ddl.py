@@ -86,7 +86,8 @@ class TestDdlPlan:
 
     def test_rollback_drops_newest_first_without_cascade(self) -> None:
         order = [statement.split()[4].rstrip(";") for statement in DDL.rollback_statements]
-        assert order[0] == "conductor_recurring_tasks"
+        assert order[0] == "conductor_workflows"
+        assert order[1] == "conductor_recurring_tasks"
         assert order[-1] == "conductor_version"
         assert "CASCADE" not in " ".join(DDL.rollback_statements)
 

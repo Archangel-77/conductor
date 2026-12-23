@@ -103,3 +103,87 @@ class TestMain:
             monkeypatch.delenv(name, raising=False)
         # Use a nonexistent env-file so no stray ./.env is picked up.
         assert main(["worker", "--env-file", "/nonexistent/does-not-exist.env"]) == 2
+
+
+class TestWorkflowsCommands:
+    """Verify the ``conductor workflows`` subcommand parser."""
+
+    def test_list_parses(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(
+            [
+                "workflows",
+                "list",
+                "--status",
+                "completed",
+                "--name",
+                "etl",
+                "--limit",
+                "5",
+                "--offset",
+                "10",
+                "--json",
+            ]
+        )
+        assert args.command == "workflows"
+        assert args.workflows_command == "list"
+        assert args.status == "completed"
+        assert args.name == "etl"
+        assert args.limit == 5
+        assert args.offset == 10
+        assert args.json is True
+
+    def test_show_parses(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["workflows", "show", "wf-123", "--json"])
+        assert args.workflows_command == "show"
+        assert args.workflow_id == "wf-123"
+        assert args.json is True
+
+    def test_cancel_parses(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["workflows", "cancel", "wf-123"])
+        assert args.workflows_command == "cancel"
+        assert args.workflow_id == "wf-123"
+
+    def test_missing_workflows_subcommand_raises(self) -> None:
+        parser = build_parser()
+        with pytest.raises(SystemExit):
+            parser.parse_args(["workflows"])
+
+    def test_workflows_missing_database_url_returns_2(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        assert (
+            main(
+                [
+                    "workflows",
+                    "list",
+                    "--env-file",
+                    "/nonexistent/does-not-exist.env",
+                ]
+            )
+            == 2
+        )
+
+    def test_format_workflow_table(self) -> None:
+        from datetime import datetime, timezone
+
+        from conductor.cli import _format_workflow_table
+        from conductor.core.models import Workflow, WorkflowStatus
+
+        assert _format_workflow_table([]) == "No workflows found."
+        workflow = Workflow(
+            "etl",
+            workflow_id="wf-1",
+            version=2,
+            status=WorkflowStatus.COMPLETED,
+            created_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        )
+        table = _format_workflow_table([workflow])
+        assert "etl" in table
+        assert "completed" in table
+        assert "wf-1" in table
+        assert "2" in table

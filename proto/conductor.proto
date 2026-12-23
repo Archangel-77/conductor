@@ -23,6 +23,18 @@ service ConductorWorker {
 
   // Return worker health and statistics.
   rpc GetWorkerStatus(StatusRequest) returns (WorkerStatus);
+
+  // Submit a workflow (DAG of nodes) into the queue.
+  rpc SubmitWorkflow(WorkflowRequest) returns (WorkflowResponse);
+
+  // Fetch one workflow with its nodes and their statuses.
+  rpc GetWorkflow(WorkflowIdRequest) returns (WorkflowResponse);
+
+  // List workflows, newest first (optionally filtered by status/name).
+  rpc ListWorkflows(ListWorkflowsRequest) returns (WorkflowListResponse);
+
+  // Cancel a workflow's pending/retrying tasks.
+  rpc CancelWorkflow(WorkflowIdRequest) returns (WorkflowResponse);
 }
 
 // A request to execute a task.
@@ -68,4 +80,54 @@ message WorkerStatus {
   repeated string registered_handlers = 6;
   bool grpc_enabled = 7;
   int32 grpc_port = 8;
+}
+
+// A node definition inside a workflow.
+message WorkflowNodeDef {
+  string name = 1;                    // unique node name
+  string handler = 2;                 // registered handler name (default: name)
+  bytes payload = 3;                  // JSON-encoded payload dict
+  repeated string depends_on = 4;     // node names that must satisfy first
+  string route = 5;                   // task route (default: "default")
+  int32 priority = 6;                 // task priority (-100..100)
+  string condition = 7;               // optional condition handler name
+}
+
+// A request to submit a workflow.
+message WorkflowRequest {
+  string name = 1;
+  repeated WorkflowNodeDef nodes = 2;
+  bytes inputs = 3;                   // JSON-encoded inputs dict
+  int32 version = 4;                  // workflow version (0 = default 1)
+  string traceparent = 5;             // optional W3C traceparent
+}
+
+// A request identifying a workflow.
+message WorkflowIdRequest {
+  string workflow_id = 1;
+}
+
+// A request to list workflows.
+message ListWorkflowsRequest {
+  string status = 1;                  // optional status filter
+  string name = 2;                    // optional name filter (all versions)
+  int32 limit = 3;                    // 0 = default (50)
+  int32 offset = 4;
+}
+
+// A workflow snapshot.
+message WorkflowResponse {
+  string workflow_id = 1;
+  string name = 2;
+  int32 version = 3;
+  string status = 4;
+  bytes inputs = 5;                   // JSON-encoded inputs dict
+  bytes nodes = 6;                    // JSON-encoded list of node snapshots
+  string error = 7;
+  string traceparent = 8;
+}
+
+// A list of workflows.
+message WorkflowListResponse {
+  repeated WorkflowResponse workflows = 1;
 }

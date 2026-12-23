@@ -60,6 +60,19 @@ class BackoffStrategyType(str, Enum):
         return self.value
 
 
+class WorkflowStatus(str, Enum):
+    """Possible states of a workflow (DAG of tasks) through its lifecycle."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+    def __str__(self) -> str:
+        return self.value
+
+
 # ---------------------------------------------------------------------------
 # Dataclasses
 # ---------------------------------------------------------------------------
@@ -197,6 +210,15 @@ class Task:
 
     traceparent: Optional[str] = None
     """W3C ``traceparent`` of the span that submitted the task (v0.3+)."""
+
+    workflow_id: Optional[str] = None
+    """Workflow this task belongs to, if any (v0.4+)."""
+
+    node_name: Optional[str] = None
+    """Node name within the workflow, if any (v0.4+)."""
+
+    condition_name: Optional[str] = None
+    """Condition handler gating a workflow node (v0.4+)."""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-friendly dictionary."""
@@ -368,6 +390,9 @@ class DLQTask:
     traceparent: Optional[str] = None
     """W3C ``traceparent`` of the submission that created the task."""
 
+    workflow_id: Optional[str] = None
+    """Workflow the task belonged to (preserved across DLQ retries)."""
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-friendly dictionary."""
         result: dict[str, Any] = asdict(self)
@@ -446,6 +471,219 @@ class RecurringTask:
         payload = data.copy()
         payload["retry_policy"] = RetryPolicy.from_dict(payload.get("retry_policy", {}))
         for field_name in ("next_run_at", "last_run_at", "created_at"):
+            val = payload.get(field_name)
+            if isinstance(val, str):
+                payload[field_name] = datetime.fromisoformat(val)
+        return cls(**payload)
+
+
+@dataclass(frozen=True)
+class WorkflowNode:
+    """A single node (task) in a workflow DAG.
+
+    Nodes are identified by ``name`` (unique within the workflow) and become
+    ordinary ``Task`` rows at submission time: ``task_type`` is ``handler``
+    when set, else the node name; ``depends_on`` is translated from node names
+    to task IDs, and the node payload is merged with the workflow inputs.
+    """
+
+    name: str
+    """Unique node name within the workflow; the default task type."""
+
+    handler: Optional[str] = None
+    """Registered handler name for the node; ``None`` falls back to ``name``."""
+
+    payload: dict[str, Any] = field(default_factory=dict)
+    """Node payload, merged with workflow inputs at submit time
+    (node payload wins on key collision)."""
+
+    depends_on: list[str] = field(default_factory=list)
+    """Names of nodes that must reach a terminal-satisfied state first."""
+
+    route: str = "default"
+    """Route the generated task is submitted to."""
+
+    priority: int = 0
+    """Priority of the generated task (-100..100)."""
+
+    condition: Optional[str] = None
+    """Handler name invoked with the workflow inputs and upstream results.
+    Its return value is interpreted as a boolean: truthy runs the node, falsy
+    skips it (marked ``cancelled``)."""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-friendly dictionary."""
+        result: dict[str, Any] = asdict(self)
+        result["depends_on"] = list(self.depends_on)
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WorkflowNode:
+        """Deserialize from a dictionary."""
+        payload = data.copy()
+        payload["depends_on"] = list(payload.get("depends_on", []))
+        return cls(**payload)
+
+
+@dataclass(frozen=True)
+class Workflow:
+    """A DAG of ``WorkflowNode`` entries submitted as one unit.
+
+    Built with the mutable builder methods (``add_task`` / ``with_inputs``)
+    and submitted via ``TaskQueue.submit_workflow()``.  Validation (duplicate
+    names, unknown dependencies, cycles) happens at build time.
+    """
+
+    name: str
+    """Workflow name; combined with ``version`` for uniqueness."""
+
+    nodes: list[WorkflowNode] = field(default_factory=list)
+    """Nodes of the DAG, in insertion order."""
+
+    inputs: dict[str, Any] = field(default_factory=dict)
+    """Workflow-level inputs merged into every node payload at submit time."""
+
+    workflow_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    """Unique identifier (UUID v4)."""
+
+    version: int = 1
+    """Workflow version; immutable per ``(name, version)`` (Sprint 3)."""
+
+    status: WorkflowStatus = WorkflowStatus.PENDING
+    """Current lifecycle status (derived from member task statuses on read)."""
+
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    """Timestamp when the workflow was created."""
+
+    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    """Timestamp of the last status change."""
+
+    # -- Builder (mutable pre-submit) --------------------------------------
+
+    def add_task(
+        self,
+        name: str,
+        handler: Optional[str] = None,
+        *,
+        payload: Optional[dict[str, Any]] = None,
+        depends_on: Optional[list[str]] = None,
+        route: str = "default",
+        priority: int = 0,
+        condition: Optional[str] = None,
+    ) -> Workflow:
+        """Add a node to the workflow.
+
+        Args:
+            name: Unique node name within the workflow.
+            handler: Registered handler name; ``None`` uses ``name`` as the
+                task type.
+            payload: Node payload (merged with workflow inputs at submit).
+            depends_on: Names of nodes this node depends on.
+            route: Route for the generated task.
+            priority: Priority for the generated task (-100..100).
+            condition: Registered handler name gating execution; its return
+                value is interpreted as a boolean (falsy skips the node).
+
+        Returns:
+            ``self`` for chaining.
+
+        Raises:
+            TaskError: On empty/duplicate name, unknown dependency,
+                self-dependency, or invalid route/priority.
+        """
+        if not name or not name.strip():
+            raise TaskError("Workflow node name must be a non-empty string")
+        if any(node.name == name for node in self.nodes):
+            raise TaskError(f"Duplicate workflow node name '{name}'")
+        deps = list(depends_on or [])
+        if name in deps:
+            raise TaskError(f"Workflow node '{name}' depends on itself")
+        if not route or not route.strip():
+            raise TaskError("Workflow node route must be a non-empty string")
+        if not isinstance(priority, int) or not (-100 <= priority <= 100):
+            raise TaskError("Workflow node priority must be an int in -100..100")
+        if condition is not None and (not isinstance(condition, str) or not condition.strip()):
+            raise TaskError("Workflow node condition must be a non-empty string")
+        node = WorkflowNode(
+            name=name,
+            handler=handler,
+            payload=dict(payload or {}),
+            depends_on=deps,
+            route=route,
+            priority=priority,
+            condition=condition,
+        )
+        object.__setattr__(self, "nodes", [*self.nodes, node])
+        return self
+
+    def with_inputs(self, **inputs: Any) -> Workflow:
+        """Merge workflow-level inputs.
+
+        Args:
+            **inputs: Keys merged into every node payload at submit time.
+
+        Returns:
+            ``self`` for chaining.
+        """
+        merged = dict(self.inputs)
+        merged.update(inputs)
+        object.__setattr__(self, "inputs", merged)
+        return self
+
+    def validate(self) -> None:
+        """Validate the DAG: unknown dependencies and cycles.
+
+        Raises:
+            TaskError: If a dependency names an unknown node, or the graph
+                contains a cycle (Kahn's algorithm).
+        """
+        names = {node.name for node in self.nodes}
+        for node in self.nodes:
+            for dep in node.depends_on:
+                if dep not in names:
+                    raise TaskError(
+                        f"Workflow '{self.name}' node '{node.name}' depends on "
+                        f"unknown node '{dep}'"
+                    )
+        # Kahn's algorithm for cycle detection.
+        in_degree: dict[str, int] = {node.name: 0 for node in self.nodes}
+        adjacency: dict[str, list[str]] = {node.name: [] for node in self.nodes}
+        for node in self.nodes:
+            for dep in node.depends_on:
+                adjacency[dep].append(node.name)
+                in_degree[node.name] += 1
+        queue = [name for name, deg in in_degree.items() if deg == 0]
+        visited = 0
+        while queue:
+            current = queue.pop()
+            visited += 1
+            for nxt in adjacency[current]:
+                in_degree[nxt] -= 1
+                if in_degree[nxt] == 0:
+                    queue.append(nxt)
+        if visited != len(self.nodes):
+            cyclic = sorted(n for n, deg in in_degree.items() if deg > 0)
+            raise TaskError(f"Workflow '{self.name}' contains a dependency cycle: {cyclic}")
+
+    # -- Serialization ------------------------------------------------------
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-friendly dictionary."""
+        result: dict[str, Any] = asdict(self)
+        result["nodes"] = [node.to_dict() for node in self.nodes]
+        result["status"] = self.status.value
+        for field_name in ("created_at", "updated_at"):
+            val = getattr(self, field_name)
+            result[field_name] = val.isoformat() if val else None
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Workflow:
+        """Deserialize from a dictionary."""
+        payload = data.copy()
+        payload["nodes"] = [WorkflowNode.from_dict(n) for n in payload.get("nodes", [])]
+        payload["status"] = WorkflowStatus(payload.get("status", "pending"))
+        for field_name in ("created_at", "updated_at"):
             val = payload.get(field_name)
             if isinstance(val, str):
                 payload[field_name] = datetime.fromisoformat(val)

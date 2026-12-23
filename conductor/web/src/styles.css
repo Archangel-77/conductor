@@ -348,3 +348,25 @@ details.card summary {
   font-size: 12px;
   letter-spacing: 0.04em;
 }
+
+.dag-wrap {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.dag {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.dag-node-name {
+  fill: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dag-node-status {
+  font-size: 10px;
+  text-transform: capitalize;
+}

@@ -15,6 +15,9 @@ from conductor.core.models import (
     WorkerStatus,
     BackoffStrategyType,
     RetryPolicy,
+    Workflow,
+    WorkflowNode,
+    WorkflowStatus,
 )
 
 from conductor.core.queue import TaskQueue
@@ -31,4 +34,7 @@ __all__: list[str] = [
     "BackoffStrategyType",
     "RetryPolicy",
     "Worker",
+    "Workflow",
+    "WorkflowNode",
+    "WorkflowStatus",
 ]

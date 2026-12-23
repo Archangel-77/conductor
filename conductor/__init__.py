@@ -28,6 +28,9 @@ from conductor.core.models import (
     TaskStatus,
     WorkerInfo,
     WorkerStatus,
+    Workflow,
+    WorkflowNode,
+    WorkflowStatus,
 )
 from conductor.db.connection import DatabasePool, PoolConfig
 from conductor.db.queries import QueryBuilder
@@ -98,5 +101,8 @@ __all__: list[str] = [
     "WorkerError",
     "WorkerInfo",
     "WorkerStatus",
+    "Workflow",
+    "WorkflowNode",
+    "WorkflowStatus",
     "DeadLetterQueue",
 ]

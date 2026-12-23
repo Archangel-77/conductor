@@ -26,6 +26,10 @@ Conductor Worker and execute tasks. A fully working **Python** client is in
      rpc ProcessTask(TaskRequest) returns (TaskResponse);
      rpc RegisterHandler(RegisterRequest) returns (RegisterResponse);
      rpc GetWorkerStatus(StatusRequest) returns (WorkerStatus);
+     rpc SubmitWorkflow(WorkflowRequest) returns (WorkflowResponse);
+     rpc GetWorkflow(WorkflowIdRequest) returns (WorkflowResponse);
+     rpc ListWorkflows(ListWorkflowsRequest) returns (WorkflowListResponse);
+     rpc CancelWorkflow(WorkflowIdRequest) returns (WorkflowResponse);
    }
    ```
 
@@ -48,3 +52,8 @@ Each stub file includes the exact command in its header.
   outcome in `conductor_tasks`.
 - `RegisterHandler` declares a handler for a `task_type` (idempotent).
 - `GetWorkerStatus` returns worker health and statistics.
+- Workflow RPCs: `SubmitWorkflow` inserts a DAG (`WorkflowRequest` with
+  `WorkflowNodeDef` entries; `inputs` and node `payload` are JSON-encoded
+  bytes), `GetWorkflow` returns the workflow plus a JSON-encoded `nodes`
+  array (statuses, dependencies, results), `ListWorkflows` lists workflows
+  newest first, and `CancelWorkflow` cancels pending/retrying member tasks.

@@ -2,7 +2,7 @@
 
 **A lightweight, production-ready async task queue for Python teams that don't need Redis.**
 
-Conductor orchestrates reliable, distributed task execution with exactly-once semantics, on the PostgreSQL, MySQL/MariaDB or SQLite database you already have. Simple API, observable by default, deploy anywhere.
+Conductor orchestrates reliable, distributed task execution on the PostgreSQL, MySQL/MariaDB or SQLite database you already have — atomic claiming, retries with backoff, a dead-letter queue, and built-in observability, with no broker to operate.
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)](https://www.python.org/)
 [![PostgreSQL 12+](https://img.shields.io/badge/PostgreSQL-12%2B-336791)](https://www.postgresql.org/)
@@ -27,6 +27,7 @@ Conductor orchestrates reliable, distributed task execution with exactly-once se
 - [Best Practices](#best-practices)
 - [Troubleshooting](#troubleshooting)
 - [Comparison to Alternatives](#comparison-to-alternatives)
+- [Known Limitations](#known-limitations)
 - [Roadmap](#roadmap)
 - [Contributing](#contributing)
 - [License](#license)
@@ -47,6 +48,7 @@ Conductor orchestrates reliable, distributed task execution with exactly-once se
 - [Best Practices](#best-practices)
 - [Troubleshooting](#troubleshooting)
 - [Comparison to Alternatives](#comparison-to-alternatives)
+- [Known Limitations](#known-limitations)
 - [Roadmap](#roadmap)
 - [Local Development](#local-development)
 - [Contributing](#contributing)
@@ -61,7 +63,7 @@ Conductor orchestrates reliable, distributed task execution with exactly-once se
 Every Python team that outgrows Celery or doesn't want Redis dependency ends up rebuilding task queue logic:
 
 - **Celery is overkill**: Over-engineered for most teams, requires Redis/RabbitMQ, steep learning curve
-- **RQ is too simple**: Works for basic cases, but lacks reliability patterns (exactly-once semantics, dead letter queues, observability)
+- **RQ is too simple**: Works for basic cases, but lacks reliability patterns (dead letter queues, atomic claiming, observability)
 - **dramatiq is okay**: Still requires external brokers, doesn't solve the "I just need PostgreSQL" case
 - **Custom solutions break**: Teams implement retry logic, task deduplication, and worker pools from scratch—each time
 
@@ -70,7 +72,7 @@ Every Python team that outgrows Celery or doesn't want Redis dependency ends up 
 Conductor solves this by:
 
 ✅ **No external dependencies** – PostgreSQL only. Deploy to any server, container, or serverless environment  
-✅ **Exactly-once semantics** – Tasks execute once, guaranteed. Built-in idempotency and deduplication  
+✅ **Crash-safe claiming** – `FOR UPDATE SKIP LOCKED` guarantees a task is handled by exactly one worker at a time, with task-level deduplication  
 ✅ **Observable from day one** – Structured logging with task-level context, Prometheus metrics (`GET /metrics`) and health checks (`GET /health`)
 ✅ **Production-ready** – Exponential backoff, circuit breakers, graceful shutdown, dead letter queues  
 ✅ **Simple API** – Submit a task in one line. Register a worker in two  
@@ -166,23 +168,26 @@ python worker.py
 python app.py
 ```
 
-**That's it.** Your task is submitted, retried on failure, and executed exactly once.
+**That's it.** Your task is submitted, claimed by exactly one worker, retried with backoff on failure, and observable end to end.
 
 ---
 
 ## Core Features
 
-### 1. Exactly-Once Semantics
+### 1. Crash-Safe Claiming (At-Least-Once Delivery)
 
-Tasks execute exactly once, even if workers crash mid-execution:
+Conductor guarantees a task is claimed by **at most one worker at a time**: the polling query locks rows with `FOR UPDATE SKIP LOCKED`, so two workers can never take the same task concurrently.
+
+Delivery is **at-least-once**, not exactly-once. A worker that dies mid-handler leaves the task in `processing`, and it is not re-dispatched automatically — see [Known Limitations](#known-limitations). Idempotent handlers are the contract, and the retry and dependency APIs are built around them:
 
 ```python
 @worker.task("process_payment")
 async def process_payment(payload):
     payment_id = payload["id"]
     
-    # If a worker crashes here, the task will NOT be retried
-    # (it was already marked as completed)
+    # A crash after the claim leaves this task in `processing`:
+    # nothing re-dispatches it automatically, so make the handler
+    # idempotent and safe to run again.
     
     if await is_payment_processed(payment_id):
         return {"status": "already_processed"}
@@ -463,6 +468,59 @@ log record while a span is active.
 
 See ``examples/12_distributed_tracing.py`` and
 [docs/configuration.md](docs/configuration.md#distributed-tracing).
+
+### 13. Workflow DAGs
+
+Define a whole pipeline as one DAG, submit it in a single call, and let the
+existing polling/claiming machinery run it:
+
+```python
+from conductor import Workflow
+
+dag = (
+    Workflow("data_pipeline")
+    .with_inputs(batch="2026-12-23")
+    .add_task("extract", "etl.extract")
+    .add_task("transform", "etl.transform", depends_on=["extract"])
+    .add_task("load", "etl.load", depends_on=["transform"])
+    .add_task(
+        "notify",
+        "etl.notify",
+        depends_on=["load"],
+        condition="should_notify",   # a registered handler returning bool
+    )
+)
+
+workflow_id = await queue.submit_workflow(dag, inputs={"env": "prod"})
+workflow = await queue.get_workflow(workflow_id)
+```
+
+- **Nodes** — each node becomes an ordinary task row (`node_name` = node name,
+  `task_type` = `handler` or the node name, dependencies translated to task
+  IDs). Validation rejects duplicate names, unknown dependencies and cycles
+  (Kahn's algorithm). `depends_on` gates ordering as in v0.2.
+- **Parallel fan-out** — independent nodes become claimable together and run
+  concurrently up to the worker's `concurrency`.
+- **Conditional nodes** — after an upstream node completes, the worker evaluates
+  the dependent node's `condition` handler with
+  `{workflow_id, node, inputs, payload, upstream}`. A falsy return **skips** the
+  node (marked `cancelled` with `condition '<name>' was false`, which satisfies
+  its dependents); a raising/unregistered handler marks it `blocked`.
+- **Status** — `pending` → `running` → `completed` / `failed` / `cancelled`,
+  derived from member tasks on read and persisted by the worker after terminal
+  events.
+- **Immutable versions** — `(name, version)` is unique (`TaskError` on
+  duplicate); `next_workflow_version(name)` picks the next free version and
+  `list_workflow_versions(name)` returns the history.
+- **Observability** — `conductor.workflow.submit`, `conductor.workflow.cancel`
+  and `conductor.workflow.node.skip` spans; `conductor_workflows_total{status}`
+  counter and `conductor_workflow_duration_seconds` histogram; workflow columns
+  in the dashboard and gRPC (`SubmitWorkflow`/`GetWorkflow`/`ListWorkflows`/
+  `CancelWorkflow`); CLI `conductor workflows list|show|cancel`.
+- Schema **v8** (`conductor_workflows` table, `workflow_id`/`node_name`/
+  `condition_name` on tasks; DLQ preserves `workflow_id`).
+
+See ``examples/13_workflow_dag.py``.
 
 ---
 
@@ -934,8 +992,8 @@ covered in detail in [docs/deployment.md](docs/deployment.md).
 - **Docker** — a `python:3.11-slim` `Dockerfile` (non-root user, healthcheck
   on `/health`, `ENTRYPOINT ["conductor"] CMD ["worker"]`):
   ```bash
-  docker build -t conductor:0.3.0 .
-  docker run --rm -e DATABASE_URL=postgresql://... -p 8000:8000 conductor:0.3.0
+  docker build -t conductor:0.4.0 .
+  docker run --rm -e DATABASE_URL=postgresql://... -p 8000:8000 conductor:0.4.0
   ```
 - **Docker Compose** — `docker-compose.yml` (dev: PostgreSQL + worker) and
   `docker-compose.prod.yml` (replicas, resource limits, log rotation, nightly
@@ -1066,6 +1124,32 @@ Get a single task by ID.
 - `task_id` (str): Task identifier
 
 **Returns**: `Task` or `None`
+
+#### `submit_workflow(workflow, *, inputs=None, version=None)`
+
+Submit a workflow DAG in one transaction.
+
+**Parameters**:
+- `workflow` (Workflow): The DAG (validated: no cycles/unknown dependencies)
+- `inputs` (dict, optional): Workflow-level inputs merged into every node
+- `version` (int, optional): Version override; defaults to `workflow.version`
+
+**Returns**: `str` – Workflow ID
+
+**Raises**: `TaskError` if the `(name, version)` already exists
+
+#### `get_workflow(workflow_id)` / `list_workflows(status=None, limit=50, offset=0, *, name=None)`
+
+Fetch one workflow (status derived from its tasks) or list workflows newest
+first.
+
+#### `list_workflow_versions(name)` / `next_workflow_version(name)`
+
+Version history (newest first) and the next free version for a workflow name.
+
+#### `cancel_workflow(workflow_id)`
+
+Cancel a workflow's `pending`/`retrying` tasks and mark it `cancelled`.
 
 ### Worker
 
@@ -1389,7 +1473,7 @@ worker = Worker(database_url=database_url)
 | Feature | Conductor | Celery | RQ | Dramatiq |
 |---------|-----------|--------|-----|----------|
 | **No external broker** | ✅ | ❌ (needs Redis/RabbitMQ) | ❌ (needs Redis) | ❌ (needs RabbitMQ) |
-| **Exactly-once semantics** | ✅ | ⚠️ (at-least-once) | ⚠️ (at-least-once) | ⚠️ (at-least-once) |
+| **Task-level deduplication** | ✅ | ❌ | ❌ | ❌ |
 | **Dead letter queue** | ✅ | ⚠️ (limited) | ❌ | ✅ |
 | **Built-in observability** | ✅ | ⚠️ (needs Flower) | ⚠️ (needs tools) | ⚠️ (needs tools) |
 | **Simple API** | ✅ | ❌ (steep learning curve) | ✅ | ✅ |
@@ -1401,7 +1485,7 @@ worker = Worker(database_url=database_url)
 
 **When to use Conductor**:
 - You don't want Redis/RabbitMQ dependency
-- You need reliability guarantees (exactly-once)
+- You want jobs and data in one datastore, with no broker to operate
 - You want simple deployment
 - Observability is important
 
@@ -1414,9 +1498,9 @@ worker = Worker(database_url=database_url)
 
 ## Performance & Benchmarks
 
-*Benchmarks under typical conditions (PostgreSQL on localhost, 4 concurrent workers):*
+*Order-of-magnitude figures measured by the author on one workstation (PostgreSQL on localhost, 4 concurrent workers). They are not yet reproduced in CI — a committed benchmark harness is on the roadmap.*
 
-| Metric | Target | Notes |
+| Metric | Measured | Notes |
 |--------|--------|-------|
 | Task submission | <2ms | Single-row insert |
 | Task polling latency | ~500ms | Dictated by poll_interval (configurable) |
@@ -1432,24 +1516,26 @@ worker = Worker(database_url=database_url)
 
 ---
 
+## Known Limitations
+
+- **A crash mid-handler can strand a task.** Claiming is atomic, but a worker that dies after claiming leaves the row in `processing`. There is no lease or reaper yet, so handlers must be idempotent and the dead-letter queue is the recovery path. A stale-task reaper is the next reliability item on the roadmap.
+- **Delivery is at-least-once, not exactly-once.** Retrying after a partial failure can re-execute a handler. Idempotency is the contract.
+- **Dispatch latency is bounded by polling.** Workers poll every `poll_interval` (default 500 ms), which sets the floor on pickup latency. Lower it at the cost of more database load, or raise worker concurrency.
+- **Single PostgreSQL primary.** All workers share one database with no read replica, so the queue competes for the same connection pool as your application workload.
+- **Benchmarks are author-measured, not CI-reproduced.** See [Performance & Benchmarks](#performance--benchmarks).
+
+---
+
 ## Roadmap
 
-### Phase 1 (v0.1 — Current)
+### v0.2.0 — released 2026-08-13
 
-✅ **Completed**:
-- Basic task queue
-- Retry logic with exponential backoff
-- Dead letter queue with retry/discard API
-- Worker pool with concurrency control
-- Graceful shutdown with signal handling
+Shipped:
 
-🔄 **In Progress**:
-- Structured logging (Sprint 5)
-- Prometheus metrics exporter (Sprint 5)
-- Health check endpoint (Sprint 5)
-- Performance benchmarks (Sprint 6)
-- Docker & deployment examples (Sprint 6)
-- Comprehensive documentation (Sprint 6)
+- Task routing, priority queues, and scheduled/recurring tasks (cron)
+- gRPC API for polyglot workers, plus a committed React dashboard
+- Per-task-type circuit breaker and task dependencies/chaining
+- Task cancellation, schema v5, and the `conductor` CLI (`conductor api`, `conductor --version`)
 
 ### Phase 2 (v0.2.0 — released 2026-08-13)
 
@@ -1457,12 +1543,13 @@ worker = Worker(database_url=database_url)
 ✅ Web dashboard, gRPC API
 ✅ Circuit breaker pattern, task dependencies/chaining
 
-### Phase 3 (v0.3.0 — released 2026-09-15; v0.4.0+ in progress)
+### Phase 3 (v0.3.0 — released 2026-09-15; v0.4.0 — released 2026-12-23)
 
 ✅ SQLite backend (v0.3.0) — embedded, single-process, parity-tested against PostgreSQL
 ✅ OpenTelemetry tracing (v0.3.0) — cross-process trace context (schema v6)
 ✅ MySQL/MariaDB backend (v0.3.0) — asyncmy driver, `FOR UPDATE SKIP LOCKED` row claiming
-🔲 Advanced workflows, task versioning (v0.4.0)
+✅ Advanced workflows (v0.4.0) — DAGs with parallel fan-out, conditional nodes, immutable versions, dashboard/gRPC/CLI support (schema v8)
+🔲 Webhooks, batch operations, tenancy/auth/quota (v0.5+)
 
 ---
 
@@ -1516,9 +1603,9 @@ process.
 
 ## Support & Community
 
-- **Documentation**: [docs.conductor.sh](https://docs.conductor.sh)
-- **Issues & Bugs**: [GitHub Issues](https://github.com/Archangel-77/Conductor/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/Archangel-77/Conductor/discussions)
+- **Documentation**: [docs index](docs/index.md) — installation, configuration, API reference, deployment, troubleshooting
+- **Issues & Bugs**: [GitHub Issues](https://github.com/Archangel-77/conductor/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/Archangel-77/conductor/discussions)
 
 ---
 

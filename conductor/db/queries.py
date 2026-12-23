@@ -58,6 +58,9 @@ TASK_COLUMNS: tuple[str, ...] = (
     "started_at",
     "completed_at",
     "traceparent",
+    "workflow_id",
+    "node_name",
+    "condition_name",
 )
 """``conductor_tasks`` columns in insert order."""
 
@@ -79,8 +82,22 @@ DEAD_LETTER_COLUMNS: tuple[str, ...] = (
     "discard_reason",
     "discarded_at",
     "traceparent",
+    "workflow_id",
 )
 """``conductor_dead_letter`` columns in insert order."""
+
+WORKFLOW_COLUMNS: tuple[str, ...] = (
+    "workflow_id",
+    "name",
+    "version",
+    "status",
+    "inputs",
+    "created_at",
+    "updated_at",
+)
+"""``conductor_workflows`` columns in insert order."""
+
+JSON_WORKFLOW_COLUMNS = frozenset({"inputs"})
 
 RECURRING_COLUMNS: tuple[str, ...] = (
     "id",
@@ -99,7 +116,7 @@ RECURRING_COLUMNS: tuple[str, ...] = (
 
 
 def _task_values(dialect: SqlDialect) -> str:
-    """Render the ``VALUES`` list for a task insert (17 columns)."""
+    """Render the ``VALUES`` list for a task insert (one per column)."""
     rendered = [
         (dialect.json_param(index) if column in JSON_TASK_COLUMNS else dialect.placeholder(index))
         for index, column in enumerate(TASK_COLUMNS, start=1)
@@ -129,6 +146,12 @@ def _validate_task_status(status: str) -> None:
     }
     if status not in valid:
         raise ValueError(f"Invalid task status '{status}'. Must be one of {valid}")
+
+
+def _validate_workflow_status(status: str) -> None:
+    valid = {"pending", "running", "completed", "failed", "cancelled"}
+    if status not in valid:
+        raise ValueError(f"Invalid workflow status '{status}'. Must be one of {valid}")
 
 
 def _validate_worker_status(status: str) -> None:
@@ -239,6 +262,9 @@ class QueryBuilder:
             task.get("started_at"),
             task.get("completed_at"),
             task.get("traceparent"),
+            task.get("workflow_id"),
+            task.get("node_name"),
+            task.get("condition_name"),
         )
         target = conn if conn is not None else self._pool
         conflicting = f"Task '{task['task_id']}' already exists"
@@ -861,6 +887,56 @@ class QueryBuilder:
             )
             return blocked_ids
 
+    async def mark_task_blocked(
+        self,
+        task_id: str,
+        error_message: str,
+    ) -> bool:
+        """Mark one pending task as ``blocked`` (idempotent).
+
+        Returns ``True`` if the task was newly blocked, ``False`` when it was
+        not pending anymore (already blocked, cancelled or completed).
+        """
+        _validate_not_empty(task_id, "task_id")
+
+        dialect = self._dialect
+        result = await self._pool.execute(
+            "UPDATE conductor_tasks "
+            f"SET status = 'blocked', error_message = {dialect.placeholder(1)}, "
+            f"completed_at = {dialect.now()} "
+            f"WHERE task_id = {dialect.placeholder(2)} AND status = 'pending'",
+            error_message,
+            task_id,
+        )
+        return dialect.normalize_rowcount(result, verb="UPDATE") == 1
+
+    async def skip_node_task(
+        self,
+        task_id: str,
+        error_message: str,
+    ) -> bool:
+        """Skip a pending workflow node: mark it ``cancelled`` (idempotent).
+
+        A skipped node is terminal and satisfies its dependents (the existing
+        "completed or cancelled" rule), so no polling-query change is needed.
+
+        Returns ``True`` if the node was newly skipped, ``False`` when it was
+        not pending anymore.
+        """
+        _validate_not_empty(task_id, "task_id")
+
+        dialect = self._dialect
+        result = await self._pool.execute(
+            "UPDATE conductor_tasks "
+            "SET status = 'cancelled', "
+            f"error_message = {dialect.placeholder(1)}, "
+            f"completed_at = {dialect.now()} "
+            f"WHERE task_id = {dialect.placeholder(2)} AND status = 'pending'",
+            error_message,
+            task_id,
+        )
+        return dialect.normalize_rowcount(result, verb="UPDATE") == 1
+
     async def clear_task_worker_id(self, task_id: str) -> bool:
         """Set ``worker_id`` to ``NULL`` for a task without changing status.
 
@@ -975,6 +1051,7 @@ class QueryBuilder:
                 ("discard_reason", "NULL"),
                 ("discarded_at", "NULL"),
                 ("traceparent", "EXCLUDED.traceparent"),
+                ("workflow_id", "EXCLUDED.workflow_id"),
             ],
         )
         query = f"""
@@ -1001,6 +1078,7 @@ class QueryBuilder:
             dlq.get("discard_reason"),
             dlq.get("discarded_at"),
             dlq.get("traceparent"),
+            dlq.get("workflow_id"),
         )
 
         if dialect.supports_returning:
@@ -1081,6 +1159,248 @@ class QueryBuilder:
             task_id,
         )
         return dialect.normalize_rowcount(result, verb="UPDATE") == 1
+
+    # ==================================================================
+    # Workflow queries
+    # ==================================================================
+
+    async def insert_workflow(
+        self,
+        workflow: dict[str, Any],
+        *,
+        conn: Optional[Any] = None,
+    ) -> str:
+        """Insert a workflow row and return its ``workflow_id``.
+
+        Expects a dictionary with at least ``workflow_id``, ``name``,
+        ``version``, ``status``, ``inputs``, ``created_at``, ``updated_at``.
+
+        Args:
+            workflow: The workflow dictionary to insert.
+            conn: Optional explicit connection/transaction to use.
+
+        Raises:
+            TaskError: If a workflow with the same ``workflow_id`` exists.
+        """
+        _validate_not_empty(workflow.get("workflow_id"), "workflow_id")
+        _validate_not_empty(workflow.get("name"), "name")
+
+        dialect = self._dialect
+        values = ", ".join(
+            (
+                dialect.json_param(index)
+                if column in JSON_WORKFLOW_COLUMNS
+                else dialect.placeholder(index)
+            )
+            for index, column in enumerate(WORKFLOW_COLUMNS, start=1)
+        )
+        conflict = dialect.insert_ignore(["workflow_id"])
+        query = f"""
+            INSERT INTO conductor_workflows (
+                {", ".join(WORKFLOW_COLUMNS)}
+            ) VALUES (
+                {values}
+            )
+            {conflict}
+            {"RETURNING workflow_id" if dialect.supports_returning else ""}
+        """
+        wf_values = (
+            workflow["workflow_id"],
+            workflow["name"],
+            workflow.get("version", 1),
+            workflow.get("status", "pending"),
+            _json(workflow.get("inputs", {})),
+            workflow.get("created_at", datetime.now(timezone.utc)),
+            workflow.get("updated_at", datetime.now(timezone.utc)),
+        )
+        target = conn if conn is not None else self._pool
+
+        if dialect.supports_returning:
+            row = await target.fetchrow(query, *wf_values)
+            if row is None:
+                raise TaskError(f"Workflow '{workflow['workflow_id']}' already exists")
+        else:
+            # No RETURNING (MySQL): the conflict clause is a no-op update, so
+            # an affected-row count of 0 means the row already existed.
+            result = await target.execute(query, *wf_values)
+            if dialect.normalize_rowcount(result) == 0:
+                raise TaskError(f"Workflow '{workflow['workflow_id']}' already exists")
+
+        return cast(str, workflow["workflow_id"])
+
+    async def select_workflow(self, workflow_id: str) -> Optional[dict[str, Any]]:
+        """Fetch a single workflow by its ID, returning a dict or ``None``."""
+        _validate_not_empty(workflow_id, "workflow_id")
+
+        dialect = self._dialect
+        query = "SELECT * FROM conductor_workflows " f"WHERE workflow_id = {dialect.placeholder(1)}"
+        row = await self._pool.fetchrow(query, workflow_id)
+        return self._row_to_dict(row) if row else None
+
+    async def select_workflow_version(
+        self,
+        name: str,
+        version: int,
+        *,
+        conn: Optional[Any] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Fetch the workflow with ``(name, version)``, or ``None``.
+
+        Versions are immutable, so this is used to reject duplicate
+        submissions.
+
+        Args:
+            name: Workflow name.
+            version: Workflow version number.
+            conn: Optional explicit connection/transaction to use.
+        """
+        _validate_not_empty(name, "name")
+        if not isinstance(version, int) or version < 1:
+            raise ValueError("version must be an integer >= 1")
+
+        dialect = self._dialect
+        query = (
+            "SELECT * FROM conductor_workflows "
+            f"WHERE name = {dialect.placeholder(1)} "
+            f"AND version = {dialect.placeholder(2)} "
+            "LIMIT 1"
+        )
+        target = conn if conn is not None else self._pool
+        row = await target.fetchrow(query, name, version)
+        return self._row_to_dict(row) if row else None
+
+    async def select_workflow_versions(self, name: str) -> list[dict[str, Any]]:
+        """Fetch every version of a workflow by name, newest version first."""
+        _validate_not_empty(name, "name")
+
+        dialect = self._dialect
+        query = (
+            "SELECT * FROM conductor_workflows "
+            f"WHERE name = {dialect.placeholder(1)} "
+            "ORDER BY version DESC"
+        )
+        rows = await self._pool.fetch(query, name)
+        return [self._row_to_dict(r) for r in rows]
+
+    async def select_workflows(
+        self,
+        status: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+        *,
+        name: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch workflows, newest first, optionally filtered by status/name."""
+        if status is not None:
+            _validate_workflow_status(status)
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+
+        dialect = self._dialect
+        conditions: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            params.append(status)
+            conditions.append(f"status = {dialect.placeholder(len(params))}")
+        if name is not None:
+            params.append(name)
+            conditions.append(f"name = {dialect.placeholder(len(params))}")
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        query = f"""
+            SELECT * FROM conductor_workflows
+            {where_clause}
+            ORDER BY created_at DESC
+            LIMIT {dialect.placeholder(len(params) + 1)}
+            OFFSET {dialect.placeholder(len(params) + 2)}
+        """
+        rows = await self._pool.fetch(query, *params, limit, offset)
+        return [self._row_to_dict(r) for r in rows]
+
+    async def update_workflow_status(
+        self,
+        workflow_id: str,
+        status: str,
+    ) -> bool:
+        """Set a workflow's status and ``updated_at``.
+
+        Returns ``True`` if a row was updated.
+        """
+        _validate_not_empty(workflow_id, "workflow_id")
+        _validate_workflow_status(status)
+
+        dialect = self._dialect
+        result = await self._pool.execute(
+            "UPDATE conductor_workflows "
+            f"SET status = {dialect.placeholder(1)}, "
+            f"updated_at = {dialect.now()} "
+            f"WHERE workflow_id = {dialect.placeholder(2)}",
+            status,
+            workflow_id,
+        )
+        return dialect.normalize_rowcount(result, verb="UPDATE") == 1
+
+    async def transition_workflow_status(
+        self,
+        workflow_id: str,
+        status: str,
+    ) -> bool:
+        """Set a workflow's status unless it is already terminal.
+
+        Terminal statuses (``completed``, ``failed``, ``cancelled``) are final,
+        so a transition out of them (or a re-write of one) is a no-op.  This
+        makes the derived-status updater safe under concurrent workers and
+        tells the caller when it won the transition (to record metrics once).
+
+        Returns ``True`` if the row transitioned, ``False`` otherwise.
+        """
+        _validate_not_empty(workflow_id, "workflow_id")
+        _validate_workflow_status(status)
+
+        dialect = self._dialect
+        result = await self._pool.execute(
+            "UPDATE conductor_workflows "
+            f"SET status = {dialect.placeholder(1)}, "
+            f"updated_at = {dialect.now()} "
+            f"WHERE workflow_id = {dialect.placeholder(2)} "
+            "AND status NOT IN ('completed', 'failed', 'cancelled')",
+            status,
+            workflow_id,
+        )
+        return dialect.normalize_rowcount(result, verb="UPDATE") == 1
+
+    async def select_workflow_tasks(self, workflow_id: str) -> list[dict[str, Any]]:
+        """Fetch all task rows belonging to a workflow, oldest first."""
+        _validate_not_empty(workflow_id, "workflow_id")
+
+        dialect = self._dialect
+        query = f"""
+            SELECT * FROM conductor_tasks
+            WHERE workflow_id = {dialect.placeholder(1)}
+            ORDER BY created_at ASC
+        """
+        rows = await self._pool.fetch(query, workflow_id)
+        return [self._row_to_dict(r) for r in rows]
+
+    async def select_node_result(
+        self,
+        workflow_id: str,
+        node_name: str,
+    ) -> Optional[dict[str, Any]]:
+        """Fetch one node's task row (result included) by workflow + node name."""
+        _validate_not_empty(workflow_id, "workflow_id")
+        _validate_not_empty(node_name, "node_name")
+
+        dialect = self._dialect
+        query = f"""
+            SELECT * FROM conductor_tasks
+            WHERE workflow_id = {dialect.placeholder(1)}
+              AND node_name = {dialect.placeholder(2)}
+            LIMIT 1
+        """
+        row = await self._pool.fetchrow(query, workflow_id, node_name)
+        return self._row_to_dict(row) if row else None
 
     # ==================================================================
     # Recurring task queries

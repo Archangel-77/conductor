@@ -768,7 +768,7 @@ task_b_id = await queue.submit(
 - [x] SQLite backend (embedded, single-server) — shipped in **v0.3.0**
 - [x] Distributed tracing (OpenTelemetry) — shipped in **v0.3.0** (schema v6 `traceparent`)
 - 🔲 Managed SaaS offering (Conductor Cloud)
-- 🔲 Advanced workflow orchestration — next (v0.4.0)
+- [x] Advanced workflow orchestration — shipped in **v0.4.0** (2026-12-23)
 - 🔲 Multi-database replication
 
 ### Possible Features
@@ -1590,7 +1590,7 @@ class Worker:
 - [x] Multi-database support (MySQL, SQLite) — v0.3.0
 - [x] Distributed tracing (OpenTelemetry) — v0.3.0
 - [ ] Conductor Cloud (SaaS)
-- [ ] Advanced workflows (DAGs) — v0.4.0, see `todo_p3.md`
+- [x] Advanced workflows (DAGs) — v0.4.0, see [todo_p3.md](todo_p3.md)
 - [ ] Task versioning
 
 ---

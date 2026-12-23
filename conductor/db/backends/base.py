@@ -123,7 +123,7 @@ class SqlDialect(ABC):
     array_columns: frozenset[str] = frozenset({"depends_on"})
     """Columns holding an array of strings."""
 
-    json_columns: frozenset[str] = frozenset({"payload", "result", "retry_policy"})
+    json_columns: frozenset[str] = frozenset({"payload", "result", "retry_policy", "inputs"})
     """Columns holding a JSON document."""
 
     timestamp_columns: frozenset[str] = frozenset(
@@ -139,6 +139,7 @@ class SqlDialect(ABC):
             "scheduled_at",
             "scheduled_for",
             "started_at",
+            "updated_at",
         }
     )
     """Columns holding a UTC timestamp."""

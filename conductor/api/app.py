@@ -43,11 +43,16 @@ from conductor.api.schemas import (
     RetryResponse,
     TaskListResponse,
     WorkerListResponse,
+    WorkflowDetailResponse,
+    WorkflowListResponse,
 )
+from conductor.core.models import WorkflowStatus
+from conductor.core.queue import _derive_workflow_status
 from conductor.db.queries import QueryBuilder
 from conductor.dlq.dead_letter_queue import DeadLetterQueue
 from conductor.exceptions import TaskError
 from conductor.observability.health import HealthChecker
+from conductor.observability.metrics import inc_workflows
 
 # Register Conductor's metric families (counters/gauges/histograms) so the
 # dashboard can report them even when no worker runs in this process.
@@ -185,6 +190,127 @@ def create_app(
             )
         await queries.cancel_task(task_id)
         logger.info("Task %s cancelled via dashboard API.", task_id)
+        return {"status": "cancelled"}
+
+    # ------------------------------------------------------------------
+    # Workflows
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/api/workflows",
+        response_model=WorkflowListResponse,
+        dependencies=[Depends(auth)],
+    )
+    async def list_workflows(
+        status: Optional[str] = Query(default=None),
+        name: Optional[str] = Query(default=None),
+        limit: int = Query(default=10, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        """List workflows, newest first, with optional status/name filters."""
+        try:
+            items = await queries.select_workflows(
+                status=status,
+                limit=limit,
+                offset=offset,
+                name=name,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"items": items, "limit": limit, "offset": offset}
+
+    @app.get(
+        "/api/workflows/{workflow_id}",
+        response_model=WorkflowDetailResponse,
+        dependencies=[Depends(auth)],
+    )
+    async def workflow_detail(workflow_id: str) -> dict[str, Any]:
+        """Fetch a workflow with its nodes (statuses) and DAG edges."""
+        workflow = await queries.select_workflow(workflow_id)
+        if workflow is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Workflow '{workflow_id}' not found.",
+            )
+        task_rows = await queries.select_workflow_tasks(workflow_id)
+        node_name_by_task: dict[str, str] = {}
+        for row in task_rows:
+            node_name_by_task[row["task_id"]] = str(row.get("node_name") or row["task_type"])
+
+        nodes: list[dict[str, Any]] = []
+        edges: list[dict[str, str]] = []
+        for row in task_rows:
+            node_name = node_name_by_task[row["task_id"]]
+            deps = [str(d) for d in (row.get("depends_on") or [])]
+            nodes.append(
+                {
+                    "task_id": row["task_id"],
+                    "node_name": node_name,
+                    "task_type": row.get("task_type"),
+                    "status": row.get("status"),
+                    "depends_on": deps,
+                    "depends_on_nodes": [node_name_by_task.get(d, d) for d in deps],
+                    "condition_name": row.get("condition_name"),
+                    "error_message": row.get("error_message"),
+                    "attempt": row.get("attempt"),
+                    "priority": row.get("priority"),
+                    "route": row.get("route"),
+                    "worker_id": row.get("worker_id"),
+                    "created_at": row.get("created_at"),
+                    "started_at": row.get("started_at"),
+                    "completed_at": row.get("completed_at"),
+                    "result": row.get("result"),
+                }
+            )
+            for dep in deps:
+                edges.append({"from": node_name_by_task.get(dep, dep), "to": node_name})
+
+        derived = (
+            "cancelled"
+            if workflow.get("status") == "cancelled"
+            else _derive_workflow_status(task_rows).value
+        )
+        workflow_payload = dict(workflow)
+        workflow_payload["status"] = derived
+        return {"workflow": workflow_payload, "nodes": nodes, "edges": edges}
+
+    @app.post(
+        "/api/workflows/{workflow_id}/cancel",
+        response_model=CancelResponse,
+        dependencies=[Depends(auth)],
+    )
+    async def cancel_workflow(workflow_id: str) -> dict[str, str]:
+        """Cancel a workflow's pending/retrying tasks."""
+        workflow = await queries.select_workflow(workflow_id)
+        if workflow is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Workflow '{workflow_id}' not found.",
+            )
+        if workflow.get("status") == "cancelled":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Workflow '{workflow_id}' is already cancelled.",
+            )
+        task_rows = await queries.select_workflow_tasks(workflow_id)
+        derived = _derive_workflow_status(task_rows)
+        if derived in (WorkflowStatus.COMPLETED, WorkflowStatus.FAILED):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Workflow '{workflow_id}' cannot be cancelled from status "
+                    f"'{derived.value}'."
+                ),
+            )
+        for row in task_rows:
+            if row.get("status") in ("pending", "retrying"):
+                await queries.cancel_task(row["task_id"])
+        transitioned = await queries.transition_workflow_status(
+            workflow_id, WorkflowStatus.CANCELLED.value
+        )
+        if transitioned:
+            inc_workflows(WorkflowStatus.CANCELLED.value)
+        logger.info("Workflow %s cancelled via dashboard API.", workflow_id)
         return {"status": "cancelled"}
 
     # ------------------------------------------------------------------

@@ -30,6 +30,30 @@ class ConductorWorkerServicer:
         _context: Any,
     ) -> conductor_pb2.WorkerStatus: ...
 
+    async def SubmitWorkflow(
+        self,
+        _request: conductor_pb2.WorkflowRequest,
+        _context: Any,
+    ) -> conductor_pb2.WorkflowResponse: ...
+
+    async def GetWorkflow(
+        self,
+        _request: conductor_pb2.WorkflowIdRequest,
+        _context: Any,
+    ) -> conductor_pb2.WorkflowResponse: ...
+
+    async def ListWorkflows(
+        self,
+        _request: conductor_pb2.ListWorkflowsRequest,
+        _context: Any,
+    ) -> conductor_pb2.WorkflowListResponse: ...
+
+    async def CancelWorkflow(
+        self,
+        _request: conductor_pb2.WorkflowIdRequest,
+        _context: Any,
+    ) -> conductor_pb2.WorkflowResponse: ...
+
 
 class ConductorWorkerStub:
     """Client stub. Over a ``grpc.aio`` channel the RPC methods return
@@ -70,6 +94,50 @@ class ConductorWorkerStub:
         _wait_for_ready: Optional[bool] = None,
         _compression: Any = None,
     ) -> Awaitable[conductor_pb2.WorkerStatus]: ...
+
+    def SubmitWorkflow(
+        self,
+        _request: conductor_pb2.WorkflowRequest,
+        *,
+        _timeout: Optional[float] = None,
+        _metadata: Any = None,
+        _credentials: Any = None,
+        _wait_for_ready: Optional[bool] = None,
+        _compression: Any = None,
+    ) -> Awaitable[conductor_pb2.WorkflowResponse]: ...
+
+    def GetWorkflow(
+        self,
+        _request: conductor_pb2.WorkflowIdRequest,
+        *,
+        _timeout: Optional[float] = None,
+        _metadata: Any = None,
+        _credentials: Any = None,
+        _wait_for_ready: Optional[bool] = None,
+        _compression: Any = None,
+    ) -> Awaitable[conductor_pb2.WorkflowResponse]: ...
+
+    def ListWorkflows(
+        self,
+        _request: conductor_pb2.ListWorkflowsRequest,
+        *,
+        _timeout: Optional[float] = None,
+        _metadata: Any = None,
+        _credentials: Any = None,
+        _wait_for_ready: Optional[bool] = None,
+        _compression: Any = None,
+    ) -> Awaitable[conductor_pb2.WorkflowListResponse]: ...
+
+    def CancelWorkflow(
+        self,
+        _request: conductor_pb2.WorkflowIdRequest,
+        *,
+        _timeout: Optional[float] = None,
+        _metadata: Any = None,
+        _credentials: Any = None,
+        _wait_for_ready: Optional[bool] = None,
+        _compression: Any = None,
+    ) -> Awaitable[conductor_pb2.WorkflowResponse]: ...
 
 
 def add_ConductorWorkerServicer_to_server(

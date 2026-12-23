@@ -53,6 +53,8 @@ scrape_configs:
 | `conductor_workers_active` | gauge | — | Workers with a heartbeat within 30 s |
 | `conductor_dlq_size` | gauge | — | Non-discarded tasks in the dead-letter queue |
 | `conductor_pending_tasks` | gauge | — | Tasks with status `pending` |
+| `conductor_workflows_total` | counter | `status` | Workflows that reached a terminal status (`completed`/`failed`/`cancelled`) |
+| `conductor_workflow_duration_seconds` | histogram | — | Workflow duration from creation to terminal status |
 
 ## Adjusting the rate window
 

@@ -217,6 +217,10 @@ service ConductorWorker {
   rpc ProcessTask(TaskRequest) returns (TaskResponse);
   rpc RegisterHandler(RegisterRequest) returns (RegisterResponse);
   rpc GetWorkerStatus(StatusRequest) returns (WorkerStatus);
+  rpc SubmitWorkflow(WorkflowRequest) returns (WorkflowResponse);
+  rpc GetWorkflow(WorkflowIdRequest) returns (WorkflowResponse);
+  rpc ListWorkflows(ListWorkflowsRequest) returns (WorkflowListResponse);
+  rpc CancelWorkflow(WorkflowIdRequest) returns (WorkflowResponse);
 }
 ```
 
@@ -225,6 +229,13 @@ service ConductorWorker {
 - `RegisterRequest { task_type }` / `RegisterResponse { registered, task_type, error }`
 - `WorkerStatus { worker_id, status, uptime_seconds, tasks_processed_total,
   tasks_failed_total, registered_handlers, grpc_enabled, grpc_port }`
+- `WorkflowRequest { name, nodes[], inputs /* JSON bytes */, version, traceparent }`
+  where each `WorkflowNodeDef { name, handler, payload /* JSON bytes */,
+  depends_on[], route, priority, condition }`
+- `WorkflowResponse { workflow_id, name, version, status, inputs /* JSON bytes */,
+  nodes /* JSON bytes */, error, traceparent }`
+- `ListWorkflowsRequest { status, name, limit, offset }` /
+  `WorkflowListResponse { workflows[] }`
 
 ### `ProcessTask`
 
@@ -243,6 +254,18 @@ error.  It cannot be re-registered with the `@worker.task()` decorator.
 ### `GetWorkerStatus`
 
 Returns the worker's health and statistics (mirrors `Worker.get_status()`).
+
+### Workflow RPCs
+
+`SubmitWorkflow` builds a `Workflow` from the node definitions (same validation
+as `TaskQueue.submit_workflow`) and inserts the DAG into the queue;
+`GetWorkflow` returns the workflow plus a JSON array of node snapshots
+(`name`, `task_id`, `task_type`, `status`, `depends_on`, `condition`, `attempt`,
+`error_message`, `result`); `ListWorkflows` lists workflows newest first with
+optional `status`/`name` filters; `CancelWorkflow` cancels pending/retrying
+tasks and marks the workflow `cancelled`. Invalid input (empty name, bad JSON,
+invalid DAG, duplicate `(name, version)`) aborts with `INVALID_ARGUMENT`; a
+missing workflow aborts with `NOT_FOUND`.
 
 ### Error mapping
 
@@ -297,6 +320,9 @@ All endpoints are under `/api` and (when an API key is configured) require an
 | `GET` | `/api/tasks` | List tasks (`status`, `route`, `task_type`, `search`, `limit`, `offset`) → `{items, total, limit, offset}` |
 | `GET` | `/api/tasks/{id}` | Task details plus `retries` history (404 if missing) |
 | `POST` | `/api/tasks/{id}/cancel` | Cancel a pending/retrying task → `{status:"cancelled"}` (404 missing, 409 not cancellable) |
+| `GET` | `/api/workflows` | List workflows (`status`, `name`, `limit`, `offset`) → `{items, limit, offset}` |
+| `GET` | `/api/workflows/{id}` | Workflow detail: `{workflow, nodes, edges}` (derived status, 404 if missing) |
+| `POST` | `/api/workflows/{id}/cancel` | Cancel a workflow's pending/retrying tasks → `{status:"cancelled"}` (404 missing, 409 terminal) |
 | `GET` | `/api/workers` | All registered workers, newest heartbeat first |
 | `GET` | `/api/metrics` | Prometheus metrics as JSON (`{metrics:[{name,type,help,samples}]}`) |
 | `GET` | `/api/dlq` | Dead-letter tasks (`limit`, `offset`, `include_discarded`) |
@@ -407,6 +433,86 @@ c = await queue.submit("publish", {}, depends_on=[b])
 
 Schema is at **v5** (`depends_on TEXT[]` + GIN index + `blocked` status);
 `SchemaManager.ensure_schema()` migrates v4 databases.
+
+---
+
+## Workflows (DAGs)
+
+A workflow is a first-class DAG of nodes submitted in one call
+(`TaskQueue.submit_workflow`). Each node becomes an ordinary task row, so the
+existing polling/claiming machinery executes it.
+
+```python
+from conductor import Workflow
+
+dag = (
+    Workflow("data_pipeline")
+    .with_inputs(batch="2026-12-23")
+    .add_task("extract", "etl.extract")
+    .add_task("transform", "etl.transform", depends_on=["extract"])
+    .add_task("load", "etl.load", depends_on=["transform"], route="etl", priority=10)
+)
+
+workflow_id = await queue.submit_workflow(dag)
+wf = await queue.get_workflow(workflow_id)
+```
+
+### Models
+
+- `Workflow` (frozen dataclass): `workflow_id`, `name`, `version=1`,
+  `nodes`, `inputs`, `status` (`WorkflowStatus`), `created_at`, `updated_at`.
+  Builder methods `add_task(name, handler=None, *, payload=None, depends_on=(),
+  route="default", priority=0, condition=None)` and `with_inputs(**kwargs)`;
+  `validate()` checks duplicate/unknown dependencies and full DAG cycles
+  (Kahn's algorithm).
+- `WorkflowNode` (frozen dataclass): `name`, `handler` (task type; defaults to
+  `name`), `payload`, `depends_on` (node names), `route`, `priority`,
+  `condition` (optional condition handler name).
+- `WorkflowStatus` (`(str, Enum)`): `pending`, `running`, `completed`, `failed`,
+  `cancelled`.
+
+### Semantics
+
+- **Dependencies** — node names are translated to task IDs at submit time and
+  stored in `depends_on`; a node is polled only after all dependencies are
+  `completed` or `cancelled`. Independent nodes fan out concurrently.
+- **Conditional nodes** — after a node completes, the worker evaluates the
+  `condition` handler of each direct dependent whose dependencies are all
+  satisfied. The handler receives
+  `{workflow_id, node, inputs, payload, upstream}` (`upstream` maps direct
+  dependency node names to their results) and its return value is interpreted
+  as a boolean. Falsy ⇒ the node is skipped: marked `cancelled` with error
+  `condition '<name>' was false` (satisfies its dependents, and downstream
+  conditions are evaluated in the same bounded pass). A raising or unregistered
+  condition handler marks the node `blocked` (propagated transitively).
+- **Status** — derived on read by `get_workflow()` and persisted by the worker
+  after terminal task events: any failed/blocked task ⇒ `failed`; all
+  completed/cancelled ⇒ `completed`; terminal statuses are final. A stored
+  `cancelled` status wins.
+- **Versions** — `(name, version)` is immutable: submitting an existing pair
+  raises `TaskError`. `next_workflow_version(name)` returns the next free
+  version; `list_workflow_versions(name)` returns the history newest-first.
+  `submit_workflow(..., version=N)` overrides `workflow.version`.
+- **Cancellation** — `cancel_workflow(id)` cancels `pending`/`retrying` member
+  tasks and sets the workflow `cancelled` (terminal).
+- **Node results** — `QueryBuilder.select_node_result(workflow_id, node_name)`
+  returns the node's task row including `result`.
+
+### Observability
+
+- Spans: `conductor.workflow.submit`, `conductor.workflow.cancel`,
+  `conductor.workflow.node.skip`; task spans stay children of the submit span
+  through the persisted `traceparent`.
+- Metrics: `conductor_workflows_total{status}` (terminal workflows) and
+  `conductor_workflow_duration_seconds`.
+- Dashboard: `/api/workflows`, `/api/workflows/{id}`, `/api/workflows/{id}/cancel`
+  plus the React workflow list and SVG DAG detail pages.
+- gRPC: `SubmitWorkflow`, `GetWorkflow`, `ListWorkflows`, `CancelWorkflow`.
+- CLI: `conductor workflows list|show|cancel`.
+
+Schema is at **v8** (`conductor_workflows` table and
+`workflow_id`/`node_name`/`condition_name` columns; DLQ preserves
+`workflow_id`). `SchemaManager.ensure_schema()` migrates older databases.
 
 ---
 
@@ -551,3 +657,8 @@ servers).
   `Worker`.
 - `conductor worker [--handlers MODULE] [--env-file PATH]` — run a worker
   from the CLI (also `python -m conductor worker`).
+- `conductor workflows list [--status S] [--name N] [--limit N] [--offset N] [--json]`
+  — list workflows (reads `DATABASE_URL`).
+- `conductor workflows show <workflow_id> [--json]` — show a workflow and its
+  node statuses.
+- `conductor workflows cancel <workflow_id>` — cancel a workflow.

@@ -4,6 +4,8 @@ import TaskDetailPage from "./pages/TaskDetailPage.jsx";
 import WorkersPage from "./pages/WorkersPage.jsx";
 import MetricsPage from "./pages/MetricsPage.jsx";
 import DlqPage from "./pages/DlqPage.jsx";
+import WorkflowsPage from "./pages/WorkflowsPage.jsx";
+import WorkflowDetailPage from "./pages/WorkflowDetailPage.jsx";
 
 export default function App() {
   return (
@@ -15,6 +17,7 @@ export default function App() {
           <NavLink to="/" end>
             Tasks
           </NavLink>
+          <NavLink to="/workflows">Workflows</NavLink>
           <NavLink to="/workers">Workers</NavLink>
           <NavLink to="/metrics">Metrics</NavLink>
           <NavLink to="/dlq">Dead Letter</NavLink>
@@ -24,6 +27,8 @@ export default function App() {
         <Routes>
           <Route path="/" element={<TasksPage />} />
           <Route path="/tasks/:id" element={<TaskDetailPage />} />
+          <Route path="/workflows" element={<WorkflowsPage />} />
+          <Route path="/workflows/:id" element={<WorkflowDetailPage />} />
           <Route path="/workers" element={<WorkersPage />} />
           <Route path="/metrics" element={<MetricsPage />} />
           <Route path="/dlq" element={<DlqPage />} />

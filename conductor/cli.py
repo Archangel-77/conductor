@@ -17,16 +17,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
+import json
 import logging
 import os
-from typing import Optional
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 
 from conductor import __version__
 from conductor.config import WorkerSettings
 from conductor.core.worker import Worker
-from conductor.exceptions import ConductorException
+from conductor.exceptions import ConductorException, TaskError
 
 logger = logging.getLogger("conductor.cli")
 
@@ -77,6 +78,41 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: CONDUCTOR_API_KEY env var, or open).",
     )
     api_parser.add_argument(
+        "--env-file",
+        default=None,
+        help="Path to a .env file to load (default: ./.env if present).",
+    )
+
+    workflows_parser = sub.add_parser(
+        "workflows",
+        help="Inspect and cancel workflow DAGs.",
+    )
+    workflows_sub = workflows_parser.add_subparsers(dest="workflows_command", required=True)
+
+    wf_list = workflows_sub.add_parser("list", help="List workflows, newest first.")
+    wf_list.add_argument("--status", default=None, help="Filter by workflow status.")
+    wf_list.add_argument("--name", default=None, help="Filter by workflow name (all versions).")
+    wf_list.add_argument("--limit", type=int, default=50, help="Maximum workflows (default: 50).")
+    wf_list.add_argument("--offset", type=int, default=0, help="Skip this many workflows.")
+    wf_list.add_argument("--json", action="store_true", help="Print JSON instead of a table.")
+    wf_list.add_argument(
+        "--env-file",
+        default=None,
+        help="Path to a .env file to load (default: ./.env if present).",
+    )
+
+    wf_show = workflows_sub.add_parser("show", help="Show a workflow and its nodes.")
+    wf_show.add_argument("workflow_id", help="Workflow ID to show.")
+    wf_show.add_argument("--json", action="store_true", help="Print JSON instead of text.")
+    wf_show.add_argument(
+        "--env-file",
+        default=None,
+        help="Path to a .env file to load (default: ./.env if present).",
+    )
+
+    wf_cancel = workflows_sub.add_parser("cancel", help="Cancel a workflow.")
+    wf_cancel.add_argument("workflow_id", help="Workflow ID to cancel.")
+    wf_cancel.add_argument(
         "--env-file",
         default=None,
         help="Path to a .env file to load (default: ./.env if present).",
@@ -208,6 +244,96 @@ async def _run_api(
     return 0
 
 
+def _format_workflow_table(workflows: list[Any]) -> str:
+    """Format workflows as a plain-text table."""
+    if not workflows:
+        return "No workflows found."
+    lines = [f"{'WORKFLOW':<24} {'VER':>4}  {'STATUS':<10} {'ID':<36} CREATED"]
+    for workflow in workflows:
+        created = workflow.created_at.isoformat() if workflow.created_at else "-"
+        lines.append(
+            f"{workflow.name[:24]:<24} {workflow.version:>4}  "
+            f"{workflow.status.value:<10} {workflow.workflow_id:<36} {created}"
+        )
+    return "\n".join(lines)
+
+
+async def _run_workflows(args: argparse.Namespace) -> int:
+    """Run a ``conductor workflows`` subcommand.
+
+    Returns:
+        ``0`` on success, ``1`` on missing workflows / errors, ``2`` on
+        configuration or usage errors.
+    """
+    if args.env_file:
+        load_dotenv(args.env_file, override=False)
+    else:
+        load_dotenv()  # Loads ./.env if present; no-op otherwise.
+
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if not database_url:
+        logger.error("DATABASE_URL environment variable is required. See .env.example.")
+        return 2
+
+    from conductor.core.queue import TaskQueue
+
+    queue = TaskQueue(database_url=database_url, pool_min_size=1, pool_max_size=2)
+    await queue.connect()
+    try:
+        if args.workflows_command == "list":
+            workflows = await queue.list_workflows(
+                status=args.status,
+                limit=args.limit,
+                offset=args.offset,
+                name=args.name,
+            )
+            if args.json:
+                print(json.dumps([w.to_dict() for w in workflows], indent=2, default=str))
+            else:
+                print(_format_workflow_table(workflows))
+            return 0
+
+        if args.workflows_command == "show":
+            workflow = await queue.get_workflow(args.workflow_id)
+            if workflow is None:
+                logger.error("Workflow '%s' not found.", args.workflow_id)
+                return 1
+            rows = await queue._query.select_workflow_tasks(workflow.workflow_id)
+            if args.json:
+                payload = {"workflow": workflow.to_dict(), "nodes": rows}
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                print(
+                    f"{workflow.name} v{workflow.version} [{workflow.status.value}] "
+                    f"{workflow.workflow_id}"
+                )
+                for row in rows:
+                    node = row.get("node_name") or row.get("task_type") or ""
+                    line = f"  {node:<20} {row.get('status', ''):<10}"
+                    if row.get("condition_name"):
+                        line += f" condition={row['condition_name']}"
+                    if row.get("error_message"):
+                        line += f"  error={row['error_message']}"
+                    print(line)
+            return 0
+
+        if args.workflows_command == "cancel":
+            await queue.cancel_workflow(args.workflow_id)
+            print(f"Workflow '{args.workflow_id}' cancelled.")
+            return 0
+
+        logger.error("Unknown workflows command '%s'.", args.workflows_command)
+        return 2
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 2
+    except TaskError as exc:
+        logger.error("%s", exc)
+        return 1
+    finally:
+        await queue.disconnect()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     """CLI entry point. Returns a process exit code."""
     parser = build_parser()
@@ -216,5 +342,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return asyncio.run(_run_worker(args.handlers, args.env_file))
     if args.command == "api":
         return asyncio.run(_run_api(args.host, args.port, args.api_key, args.env_file))
+    if args.command == "workflows":
+        return asyncio.run(_run_workflows(args))
     parser.error(f"Unknown command '{args.command}'")
     return 2
