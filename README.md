@@ -8,6 +8,8 @@ Conductor orchestrates reliable, distributed task execution on the PostgreSQL, M
 [![PostgreSQL 12+](https://img.shields.io/badge/PostgreSQL-12%2B-336791)](https://www.postgresql.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![PyPI version](https://img.shields.io/pypi/v/conductor-task-queue.svg)](https://pypi.org/project/conductor-task-queue/)
+[![Downloads](https://pepy.tech/badge/conductor-task-queue)](https://pepy.tech/project/conductor-task-queue)
+[![Downloads/month](https://pepy.tech/badge/conductor-task-queue/month)](https://pepy.tech/project/conductor-task-queue)
 [![Tests](https://img.shields.io/github/actions/workflow/status/Archangel-77/Conductor/test.yml?label=tests)](https://github.com/Archangel-77/Conductor/actions)
 [![Coverage](https://img.shields.io/codecov/c/github/Archangel-77/Conductor)](https://codecov.io/gh/Archangel-77/Conductor)
 
