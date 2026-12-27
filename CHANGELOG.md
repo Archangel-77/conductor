@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Payload templates for workflow nodes**: strings of the form
+  `$ref:<node>.<dotted.path>` inside a node payload are substituted at
+  execution time with the value at that path in the referenced upstream
+  node's stored result (dict keys and list indices supported). Resolution is
+  per-execution and cached per node; failures (missing node/result/path) go
+  through the normal retry/DLQ path. No schema change.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

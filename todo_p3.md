@@ -202,9 +202,10 @@ v6→v7 migration tested on all backends, `submit_workflow()` demo in `examples/
 - [x] Node results (task result JSON) already land in the tasks table; expose
       `QueryBuilder.select_node_result(workflow_id, node_name)` so condition
       handlers and downstream payloads can read upstream results.
-- [ ] Optional: `payload_template` on nodes — `"$ref:extract.output.rows"` style
-      substitution from upstream results at submit time. **Defer if it grows**;
-      condition handlers reading results directly is the MVP.
+- [x] Optional: `payload_template` on nodes — `"$ref:extract.output.rows"` style
+      substitution from upstream results. Implemented at **execution time** in
+      the worker (`conductor/core/templates.py`), not at submit time, because
+      upstream results do not exist at submit; no schema change.
 
 ### 2.4 Tracing & metrics
 
@@ -357,8 +358,11 @@ Sprint 1".)*
 - gRPC workflow RPCs live on the existing `ConductorWorker` service and reuse
   the worker's connection pool through a `TaskQueue` facade
   (`TaskQueue(..., pool=worker_pool)`), so no second pool is opened.
-- `payload_template` substitution was deferred: condition handlers reading
-  upstream results directly is the MVP.
+- `payload_template` substitution is implemented at execution time: the worker
+  resolves `$ref:<node>.<dotted.path>` strings in node payloads against
+  upstream node results (`conductor/core/templates.py`, cached per node per
+  execution); failures route through the normal retry/DLQ path. No schema
+  change — the payload column already carries the templates.
 - Windows parity: the perf harness no longer imports `resource` at module scope
   (ctypes `GetProcessMemoryInfo` on win32), and the frontend build has a
   PowerShell counterpart (`scripts/build_frontend.ps1`).

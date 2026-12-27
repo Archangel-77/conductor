@@ -232,6 +232,77 @@ class TestWorkflowExecution:
         assert all(r["status"] == "completed" for r in rows)
         assert by_name["a"]["result"] == {"ok": True}
 
+    async def test_payload_template_ref_resolves_upstream_result(self, queue: TaskQueue) -> None:
+        from tests.conftest import TEST_DATABASE_URL
+
+        seen: dict[str, dict[str, Any]] = {}
+
+        async def producer(payload: dict[str, Any]) -> dict[str, Any]:
+            return {"value": payload["value"], "nested": {"deep": 7}}
+
+        async def consumer(payload: dict[str, Any]) -> dict[str, Any]:
+            seen["payload"] = payload
+            return {"ok": True}
+
+        wf = (
+            Workflow(_wf_name("exec-template"))
+            .add_task("producer", payload={"value": 42})
+            .add_task(
+                "consumer",
+                payload={
+                    "v": "$ref:producer.value",
+                    "d": "$ref:producer.nested.deep",
+                    "plain": "kept",
+                },
+                depends_on=["producer"],
+            )
+        )
+        wid = await queue.submit_workflow(wf)
+
+        w = _worker(TEST_DATABASE_URL)
+        w.task("producer")(producer)
+        w.task("consumer")(consumer)
+        async with w:
+            await _drain(w)
+
+        assert seen["payload"] == {"v": 42, "d": 7, "plain": "kept"}
+        fetched = await queue.get_workflow(wid)
+        assert fetched is not None
+        assert fetched.status == WorkflowStatus.COMPLETED
+
+    async def test_payload_template_missing_path_fails_task(self, queue: TaskQueue) -> None:
+        from tests.conftest import TEST_DATABASE_URL
+
+        async def producer(payload: dict[str, Any]) -> dict[str, Any]:
+            return {"value": 1}
+
+        async def consumer(payload: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True}
+
+        wf = (
+            Workflow(_wf_name("exec-template-missing"))
+            .add_task("producer", payload={"value": 1})
+            .add_task(
+                "consumer",
+                payload={"v": "$ref:producer.nope"},
+                depends_on=["producer"],
+            )
+        )
+        wid = await queue.submit_workflow(wf)
+
+        w = _worker(TEST_DATABASE_URL)
+        w.task("producer")(producer)
+        w.task("consumer")(consumer)
+        async with w:
+            await _drain(w)
+
+        rows = await queue._query.select_workflow_tasks(wid)
+        by_name = {r["node_name"]: r for r in rows}
+        # The consumer exhausts its retries and lands in the DLQ; the row is
+        # 'retrying' until the final attempt flips it to 'failed'.
+        assert by_name["consumer"]["status"] in ("retrying", "failed")
+        assert "payload template" in by_name["consumer"]["error_message"]
+
     async def test_diamond_dag_completes(self, queue: TaskQueue) -> None:
         from tests.conftest import TEST_DATABASE_URL
 

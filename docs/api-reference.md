@@ -485,6 +485,13 @@ wf = await queue.get_workflow(workflow_id)
   `condition '<name>' was false` (satisfies its dependents, and downstream
   conditions are evaluated in the same bounded pass). A raising or unregistered
   condition handler marks the node `blocked` (propagated transitively).
+- **Payload templates** — any string in a node payload matching
+  `$ref:<node>.<dotted.path>` is substituted at execution time with the value
+  at that path in the referenced upstream node's stored result (dict keys and
+  list indices). Resolution happens in the worker before the handler runs; a
+  missing node, missing result, or missing path fails the task through the
+  normal retry/DLQ path with a `payload template resolution failed: ...`
+  error. Non-string values pass through untouched.
 - **Status** — derived on read by `get_workflow()` and persisted by the worker
   after terminal task events: any failed/blocked task ⇒ `failed`; all
   completed/cancelled ⇒ `completed`; terminal statuses are final. A stored

@@ -46,10 +46,11 @@ from conductor.circuit_breaker import (
     CircuitState,
 )
 from conductor.core.queue import TaskQueue, _derive_workflow_status, _task_to_db_dict
+from conductor.core.templates import PayloadResolver, payload_has_refs
 from conductor.db.connection import DatabasePool
 from conductor.db.queries import QueryBuilder
 from conductor.db.schema import SchemaManager
-from conductor.exceptions import TracingError, WorkerError
+from conductor.exceptions import TaskError, TracingError, WorkerError
 from conductor.observability.metrics import (
     inc_tasks_completed,
     inc_tasks_failed,
@@ -790,9 +791,26 @@ class Worker:
             self._current_task_id = None
             return
 
+        # Resolve $ref: payload templates against upstream node results.
+        payload = task.payload
+        if task.workflow_id is not None and payload_has_refs(payload):
+            resolver = PayloadResolver(
+                lambda wf, node: queries.select_node_result(wf, node),
+                task.workflow_id,
+            )
+            try:
+                payload = await resolver.resolve(payload)
+            except TaskError as exc:
+                error_msg = f"payload template resolution failed: {exc}"
+                tracing.record_error(error_msg, exc)
+                await self._handle_task_failure(task, error_msg)
+                self._tasks_failed_total += 1
+                self._current_task_id = None
+                return
+
         # Execute the handler with the task payload
         start_time = time.monotonic()
-        result, handler_exc = await _call_handler(handler, task.payload)
+        result, handler_exc = await _call_handler(handler, payload)
         if handler_exc is not None:
             duration_ms = (time.monotonic() - start_time) * 1000
             duration_sec = duration_ms / 1000.0
