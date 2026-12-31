@@ -17,6 +17,10 @@ three run the same parity-tested core flows.
 - [Troubleshooting](troubleshooting.md) — common issues & debugging
 - [Grafana Dashboard](grafana/README.md) — metrics visualization
 
+## Design notes
+
+- [Why Conductor claims with `FOR UPDATE SKIP LOCKED`](why-skip-locked.md) — atomic claiming on PostgreSQL, MySQL/MariaDB and SQLite
+
 ## Repository
 
 - [README](../README.md) — overview, quick start, comparison

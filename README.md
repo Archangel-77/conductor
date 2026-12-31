@@ -1069,6 +1069,9 @@ in [docs/grafana/](docs/grafana/README.md).
    claim rows with `FOR UPDATE SKIP LOCKED` and scale workers horizontally; SQLite is embedded and
    single-process (one worker per database file).
 
+Design note: [Why Conductor claims with `FOR UPDATE SKIP LOCKED`](docs/why-skip-locked.md) —
+how the claim works on each backend, the `AS MATERIALIZED` trap, and where the limits are.
+
 ---
 
 ## API Reference
